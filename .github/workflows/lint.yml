@@ -37,7 +37,7 @@ jobs:
           python-version: "3.10"
 
       - name: Install dependencies
-        run: pip install -e .
+        run: pip install -e . graphviz
 
       - name: Verify Burr documentation
         run: python docs/verify.py

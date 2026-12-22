@@ -719,6 +719,13 @@ def create_app(settings: Settings, chat_client: ChatClient) -> FastAPI:
                 # sentinel не нужен: клиент уже отключился, но кладём
                 # его же — sse_generator может всё ещё ждать.
                 _active_streams.unregister(session_id)
+                # Сессия удалена во время хода: Burr успевает записать
+                # failed-шаг ПОСЛЕ удаления (персистор worker'а —
+                # отдельное соединение, DELETE его не останавливает).
+                # Без этой чистки сессия «воскресает» в сайдбаре.
+                # Вычистляем записи этой сессии и каталог трекера.
+                if cancel_flag.is_set():
+                    _cleanup_deleted_session(request_persister, settings, session_id)
                 queue.put_nowait(_sentinel)
 
         async def sse_generator():
@@ -782,3 +789,46 @@ def _sse(data: dict[str, object]) -> str:
     текста безопасны.
     """
     return f"data: {json.dumps(data, ensure_ascii=False)}\n\n"
+
+
+def _cleanup_deleted_session(persister, settings: Settings, session_id: str) -> None:
+    """Вычистляет следы удалённой сессии после отменённого worker'а.
+
+    Почему это нужно?
+    DELETE удаляет записи из БД, но worker-поток в этот момент ещё
+    жив: Burr-персистор worker'а (отдельное sqlite-соединение) успевает
+    записать failed-шаг ПОСЛЕ удаления — сессия «воскресает» в
+    сайдбаре. Worker видит cancel_flag и сам доочищает:
+
+    1. DELETE всех записей сессии из burr_state (параметризованный
+       SQL — как в SessionService.delete_session; у SQLitePersister
+       0.43.0 нет delete-метода).
+    2. Удаление каталога трекера ~/.burr/<project>/<session_id>
+       (graph.json, log.jsonl, steps/) — иначе сироты на диске.
+
+    Вызывается из worker-потока (свой персистор, свой контекст) —
+    sqlite3.check_same_thread соблюдён. Ошибки логируются, но не
+    пробрасываются: worker уже завершается, ронять его нельзя.
+    """
+    try:
+        cursor = persister.connection.cursor()
+        try:
+            cursor.execute(
+                f"DELETE FROM {persister.table_name} WHERE app_id = ? AND partition_key = ?",
+                (session_id, settings.tracker_project),
+            )
+            persister.connection.commit()
+        finally:
+            cursor.close()
+        logger.info("Cleaned up deleted session records: %s", session_id)
+    except Exception:  # noqa: BLE001 - не роняем завершающийся worker
+        logger.warning("Cleanup of deleted session failed: %s", session_id, exc_info=True)
+    try:
+        import shutil
+
+        tracker_root = Path.home() / ".burr" / settings.tracker_project / session_id
+        if tracker_root.is_dir():
+            shutil.rmtree(tracker_root, ignore_errors=True)
+            logger.info("Cleaned up tracker dir of deleted session: %s", session_id)
+    except Exception:  # noqa: BLE001
+        logger.warning("Tracker cleanup failed: %s", session_id, exc_info=True)

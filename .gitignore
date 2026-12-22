@@ -32,3 +32,5 @@ Thumbs.db
 test_sid.txt
 debug_*.txt
 debug_*.py
+# Артефакт сборки сайта документации (создаётся CI / tools/build_docs_site.py)
+_site/

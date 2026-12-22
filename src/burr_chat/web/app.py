@@ -1,0 +1,649 @@
+"""FastAPI-приложение: роутеры, SSE-стриминг, раздача статики.
+
+Зачем нужен этот модуль
+-----------------------
+Это «транспортный» слой: он превращает HTTP-запросы в вызовы сервисов
+(SessionService, UploadStore) и Burr-приложения, а результаты — в JSON
+или SSE-поток. Никакой бизнес-логики здесь нет.
+
+Ключевые решения
+----------------
+1. **SSE (Server-Sent Events), а не WebSocket.**
+   SSE — односторонний поток сервер→клиент поверх обычного HTTP. Для
+   стриминга LLM этого достаточно (ответ только «течёт» вниз), а
+   отладка проще: тот же URL открывается в браузере и в curl.
+   Формат события: ``data: <json>\\n\\n``.
+
+2. **Фабрика create_app(), а не глобальный app.**
+   Тесты могут создать приложение со своими настройками (InMemory
+   персистор, временная директория) без побочных эффектов на реальные
+   файлы. Это тот же паттерн, что composition root в __main__.py.
+
+3. **Блокирующий Burr внутри async-эндпоинтов.**
+   Burr (стрим LLM) — синхронный и блокирующий. В async-эндпоинте его
+   нельзя запускать напрямую в event loop (подвесит весь сервер).
+   Решение: ``run_in_threadpool`` из starlette — функция уходит в
+   отдельный поток, event loop свободен. Для SSE-генератора
+   используем sync-генератор в StreamingResponse: starlette сам
+   исполняет его в threadpool.
+
+4. **Обрыв соединения клиента.**
+   Когда клиент закрывает вкладку во время стрима, generator
+   закрывается (GeneratorExit). Burr при досрочной остановке помечает
+   шаг status="failed" — при следующем открытии сессии шаг повторится.
+   Это документированное поведение 0.43.0 (docs/10-streaming.md).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+from pathlib import Path
+
+from fastapi import FastAPI, HTTPException, UploadFile
+from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+
+from burr_chat.config import Settings
+from burr_chat.llm import ChatClient, LLMError
+from burr_chat.personas import generate_character, generate_name, new_persona
+from burr_chat.web.sessions import SessionService
+from burr_chat.web.storage import UploadError, UploadStore
+
+logger = logging.getLogger(__name__)
+
+_WEB_DIR = Path(__file__).resolve().parent
+
+
+class ChatRequest(BaseModel):
+    """Тело POST-запроса на отправку сообщения."""
+
+    prompt: str = ""
+    # Вложения уже сохранены (/api/sessions/{id}/files) и передаются
+    # как список {"path": ..., "kind": ...}.
+    attachments: list[dict[str, str]] = []
+    # Включить веб-поиск (SearXNG) для этого хода. Флаг из UI:
+    # пользователь сам решает, нужен ли поиск конкретному вопросу.
+    use_search: bool = False
+    # Групповой чат: «продолжить дискуссию БЕЗ сообщения пользователя».
+    # Ставится, когда пользователь добавил счётчик реплик в настройках
+    # группы и закрыл окно: stream_group не добавляет сообщение в
+    # историю, а продолжает дискусию с того Speaking, чья очередь по
+    # ротации после последнего говорившего.
+    continue_discussion: bool = False
+    # Групповой чат: «СТАРТ дискуссии без сообщения» — пользователь
+    # нажал «Отправить» с пустым полем. stream_group не добавляет
+    # сообщение в историю и запускает фазу 1 обычным порядком
+    # (по кругу — первый в списке; диспетчер — модель выбирает;
+    # случайно — случайная).
+    start_discussion: bool = False
+
+
+class BulkDeleteRequest(BaseModel):
+    """Тело POST-запроса на массовое удаление сессий.
+
+    Почему отдельная модель, а не list[str] напрямую?
+    FastAPI лучше валидирует и документирует именованные поля; плюс
+    сюда легко добавить фильтры (например, "удалить все пустые") без
+    смены контракта API.
+    """
+
+    session_ids: list[str]
+
+
+class CreateSessionRequest(BaseModel):
+    """Тело POST-запроса на создание сессии.
+
+    mode: "classic" (обычный чат, ИИ отвечает) или "group" (групповой
+    чат с AI-собеседниками). По умолчанию classic — старый клиент
+    (без тела запроса) продолжает работать.
+    """
+
+    mode: str = "classic"
+
+
+class AddPersonaRequest(BaseModel):
+    """Тело POST-запроса на добавление собеседника в групповой чат.
+
+    Все поля опциональны: пустое имя/характер генерируются сервером
+    (кнопка «🎲» в модалке — это просто автозаполнение, сервер не
+    доверяет клиенту и генерирует сам, если поля пусты).
+    """
+
+    name: str = ""
+    system_prompt: str = ""
+    # Стартовый текст = первое сообщение собеседника в чате.
+    starter_text: str = ""
+
+
+class PersonaCounterRequest(BaseModel):
+    """Тело PUT-запроса: прибавить N реплик к счётчику каждого собеседника."""
+
+    amount: int
+
+
+class GroupSettingsRequest(BaseModel):
+    """Тело PUT-запроса: режим выбора следующего говорящего."""
+
+    speaker_mode: str
+
+
+class SettingsUpdate(BaseModel):
+    """Тело PUT-запроса на изменение настроек.
+
+    Почему только «безопасные» поля?
+    base_url/api_key/db_path трогать из UI нельзя: смена адреса — это
+    пересоздание SDK-клиента, а смена БД — потеря сессий. UI управляет
+    только параметрами КАЧЕСТВА/ПОВЕДЕНИЯ модели, контекста и поиска.
+    """
+
+    model: str | None = None
+    system_prompt: str | None = None
+    max_context_turns: int | None = None
+    max_output_tokens: int | None = None
+    reasoning_effort: str | None = None
+    # --- Поиск ---
+    searxng_url: str | None = None
+    search_max_results: int | None = None
+    search_snippet_chars: int | None = None
+
+
+def create_app(settings: Settings, chat_client: ChatClient) -> FastAPI:
+    """Фабрика FastAPI-приложения (composition root для веба)."""
+    from burr.core.persistence import SQLitePersister
+
+    from burr_chat.application import build_streaming_application
+    from burr_chat.search import SearXNGProvider
+
+    # --- Инфраструктура: создаётся ОДИН раз при старте ---
+    persister = SQLitePersister.from_values(db_path=str(settings.db_path), table_name="burr_state")
+    persister.initialize()  # обязательно до передачи в builder
+    sessions = SessionService(settings, persister)
+    uploads = UploadStore(settings.uploads_dir, settings.max_upload_bytes)
+    # Поисковый провайдер: один httpx-клиент и кэш на всё приложение.
+    # Settings подменяются в рантайме (PUT /api/settings) — провайдер
+    # читает settings из current_settings[0] при каждом вызове search,
+    # поэтому изменения URL/лимитов применяются сразу.
+    search_provider = SearXNGProvider(settings)
+
+    # mutable-контейнер для рантайм-настроек: chat_client.settings
+    # заменяется на НОВЫЙ Settings при PUT /api/settings (данныеclass
+    # frozen=True — мутация запрещена, поэтому подменяем целиком).
+    current_settings: list[Settings] = [settings]
+
+    app = FastAPI(title="burr-chat", docs_url=None, redoc_url=None)
+
+    # --- Раздача загруженных файлов и статического фронтенда ---
+    settings.uploads_dir.mkdir(parents=True, exist_ok=True)
+    app.mount(
+        "/uploads",
+        StaticFiles(directory=str(settings.uploads_dir)),
+        name="uploads",
+    )
+
+    # ------------------------------------------------------------------
+    # Страница
+    # ------------------------------------------------------------------
+    @app.get("/")
+    async def index() -> FileResponse:
+        return FileResponse(_WEB_DIR / "templates" / "index.html")
+
+    app.mount(
+        "/static",
+        StaticFiles(directory=str(_WEB_DIR / "static")),
+        name="static",
+    )
+
+    # ------------------------------------------------------------------
+    # Настройки
+    # ------------------------------------------------------------------
+    @app.get("/api/settings")
+    async def get_settings() -> dict[str, object]:
+        """Текущие настройки для формы в UI.
+
+        api_key и base_url НЕ отдаём: ключ — секрет, а адрес сервера
+        UI не меняет. Отдаём только то, что можно осмысленно показать
+        и отредактировать.
+        """
+        s = current_settings[0]
+        return {
+            "model": s.model,
+            "system_prompt": s.system_prompt,
+            "max_context_turns": s.max_context_turns,
+            "max_output_tokens": s.max_output_tokens,
+            "reasoning_effort": s.reasoning_effort,
+            "reasoning_efforts": list(Settings.REASONING_EFFORTS),
+            # --- Поиск ---
+            "searxng_url": s.searxng_url,
+            "search_max_results": s.search_max_results,
+            "search_snippet_chars": s.search_snippet_chars,
+            "search_enabled": bool(s.searxng_url.strip()),
+            # Метаданные сервера (read-only): показываются в UI как справка.
+            "base_url": s.base_url,
+            "tracker_project": s.tracker_project,
+            "db_path": str(s.db_path),
+            "max_upload_mb": s.max_upload_bytes // (1024 * 1024),
+        }
+
+    @app.put("/api/settings")
+    async def update_settings(body: SettingsUpdate) -> dict[str, object]:
+        """Обновляет настройки «качества модели» в рантайме.
+
+        Почему replace, а не mutate?
+        Settings — frozen dataclass (immutable by design). Правильный
+        способ «изменить» — собрать НОВЫЙ экземпляр через dataclasses.replace
+        и подставить его в контейнер. Все потоки, читающие current_settings[0],
+        увидят новый объект (атомарная подмена ссылки в CPython).
+
+        Валидация: validate_runtime() поймает неверный reasoning_effort
+        или нулевые лимиты — клиент получит 400 с понятным сообщением.
+        """
+        from dataclasses import replace
+
+        from burr_chat.config import ConfigError
+
+        s = current_settings[0]
+        try:
+            new_settings = replace(
+                s,
+                model=body.model if body.model is not None else s.model,
+                system_prompt=(
+                    body.system_prompt if body.system_prompt is not None else s.system_prompt
+                ),
+                max_context_turns=(
+                    body.max_context_turns
+                    if body.max_context_turns is not None
+                    else s.max_context_turns
+                ),
+                max_output_tokens=(
+                    body.max_output_tokens
+                    if body.max_output_tokens is not None
+                    else s.max_output_tokens
+                ),
+                reasoning_effort=(
+                    body.reasoning_effort.lower()
+                    if body.reasoning_effort is not None
+                    else s.reasoning_effort
+                ),
+                # --- Поиск ---
+                searxng_url=(
+                    body.searxng_url.strip() if body.searxng_url is not None else s.searxng_url
+                ),
+                search_max_results=(
+                    body.search_max_results
+                    if body.search_max_results is not None
+                    else s.search_max_results
+                ),
+                search_snippet_chars=(
+                    body.search_snippet_chars
+                    if body.search_snippet_chars is not None
+                    else s.search_snippet_chars
+                ),
+            )
+            new_settings.validate_runtime()
+        except ConfigError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        current_settings[0] = new_settings
+        # Клиент читает settings в build_messages/stream_complete через
+        # chat_client.settings — подменяем и там.
+        chat_client.settings = new_settings
+        logger.info(
+            "Settings updated: model=%s effort=%s",
+            new_settings.model,
+            new_settings.reasoning_effort,
+        )
+        return await get_settings()
+
+    # ------------------------------------------------------------------
+    # Сессии
+    # ------------------------------------------------------------------
+    @app.get("/api/sessions")
+    async def list_sessions() -> list[dict[str, object]]:
+        return [
+            {
+                "session_id": s.session_id,
+                "title": s.title,
+                "turns": s.turns,
+                "updated_at": s.updated_at,
+                "mode": s.mode,
+            }
+            for s in sessions.list_sessions()
+        ]
+
+    @app.post("/api/sessions", status_code=201)
+    async def create_session(body: CreateSessionRequest | None = None) -> dict[str, str]:
+        # Тело опционально: старый клиент шлёт POST без тела — получаем
+        # classic. Валидация mode: неизвестное значение → 400.
+        mode = body.mode if body is not None else "classic"
+        if mode not in ("classic", "group"):
+            raise HTTPException(status_code=400, detail="mode должен быть classic или group")
+        session_id = sessions.create_session(mode)
+        return {"session_id": session_id, "mode": mode}
+
+    @app.delete("/api/sessions/{session_id}", status_code=204)
+    async def delete_session(session_id: str) -> None:
+        """Удаляет сессию вместе с историей.
+
+        Почему 204, а не 404 для несуществующей сессии?
+        DELETE идемпотентен по HTTP-спеке: повторное удаление уже
+        удалённого ресурс — успешная операция (состояние сервера не
+        изменилось). Клиенту важно знать «сессии больше нет», а не
+        «была ли она вообще». 204 No Content — стандартный ответ.
+        """
+        sessions.delete_session(session_id)
+
+    @app.post("/api/sessions/bulk-delete")
+    async def bulk_delete_sessions(body: BulkDeleteRequest) -> dict[str, int]:
+        """Удаляет несколько сессий за один запрос.
+
+        Почему POST, а не DELETE с телом?
+        Тело в DELETE — нестандартно (не все прокси/клиенты его
+        передают), поэтому массовые операции принято делать через
+        POST с явным именем действия. Возвращаем число удалённых —
+        клиенту полезно знать, что реально было удалено (идемпотентность:
+        несуществующие id просто не удалены).
+
+        Почему не транзакция на весь список?
+        SQLite-персистор выполняет DELETE по одному запросу на id;
+        оборвать всё или ничего здесь не имеет смысла — каждая сессия
+        удаляется независимо, а повторный запрос доудалит остаток.
+        """
+        deleted = 0
+        for session_id in body.session_ids:
+            if sessions.delete_session(session_id):
+                deleted += 1
+        return {"deleted": deleted}
+
+    @app.get("/api/sessions/{session_id}")
+    async def get_session(session_id: str) -> dict[str, object]:
+        history = sessions.load_history(session_id)
+        if history is None:
+            raise HTTPException(status_code=404, detail="Сессия не найдена")
+        return {
+            "session_id": history.session_id,
+            "messages": history.messages,
+            # Групповой режим: карточки собеседников и режим выбора
+            # говорящего — UI рисует карточки и показывает настройки.
+            "mode": history.mode,
+            "personas": history.personas,
+            "speaker_mode": history.speaker_mode,
+        }
+
+    # ------------------------------------------------------------------
+    # Групповой чат: собеседники и настройки
+    # ------------------------------------------------------------------
+    @app.get("/api/personas/suggest")
+    async def suggest_persona() -> dict[str, str]:
+        """Предложение имени и характера для модалки «добавить собеседника».
+
+        Генерация серверная и детерминированно-случайная (без LLM):
+        мгновенный отклик кнопки «🎲» и работа офлайн. Уникальность
+        имени в рамках сессии обеспечивает вызывающий код (существующие
+        имена не передаются — повтор допустим, пользователь увидит
+        предложение и может поправить вручную).
+        """
+        name = generate_name()
+        return {"name": name, "character": generate_character(name)}
+
+    @app.post("/api/sessions/{session_id}/personas", status_code=201)
+    async def add_persona(session_id: str, body: AddPersonaRequest) -> dict[str, object]:
+        """Добавляет карточку собеседника в групповой чат.
+
+        Сессия может быть «заготовлена», но ещё не материализована в БД
+        (первый ход не сделан) — add_persona создаёт запись с mode="group"
+        сама. Проверка режима выполняется только если сессия уже есть в БД
+        и её mode != "group" (классический чат нельзя перевести в групповой).
+        """
+        existing = sessions.load_history(session_id)
+        if existing is None:
+            raise HTTPException(status_code=404, detail="Сессия не найдена")
+        has_db_record = sessions.has_db_record(session_id)
+        if has_db_record and existing.mode != "group":
+            raise HTTPException(
+                status_code=400, detail="Собеседники добавляются только в групповой чат"
+            )
+        existing_names = {str(p.get("name", "")) for p in existing.personas}
+        name = body.name.strip() or generate_name(existing_names)
+        system_prompt = body.system_prompt.strip() or generate_character(name)
+        persona = new_persona(
+            name=name,
+            system_prompt=system_prompt,
+            counter=current_settings[0].group_default_counter,
+            existing_names=existing_names,
+        )
+        result = sessions.add_persona(session_id, persona, body.starter_text)
+        return result
+
+    @app.put("/api/sessions/{session_id}/persona-counter")
+    async def add_persona_counter(session_id: str, body: PersonaCounterRequest) -> dict[str, int]:
+        """Кнопка «Добавить» в настройках группового чата: +N каждому."""
+        if body.amount < 1:
+            raise HTTPException(status_code=400, detail="amount должен быть >= 1")
+        affected = sessions.add_counter(session_id, body.amount)
+        return {"affected": affected}
+
+    @app.put("/api/sessions/{session_id}/group-settings")
+    async def update_group_settings(session_id: str, body: GroupSettingsRequest) -> dict[str, str]:
+        """Сохраняет режим выбора следующего говорящего."""
+        if body.speaker_mode not in Settings.SPEAKER_MODES:
+            raise HTTPException(
+                status_code=400,
+                detail=f"speaker_mode должен быть одним из {', '.join(Settings.SPEAKER_MODES)}",
+            )
+        if not sessions.set_speaker_mode(session_id, body.speaker_mode):
+            raise HTTPException(status_code=404, detail="Сессия не найдена")
+        return {"speaker_mode": body.speaker_mode}
+
+    # ------------------------------------------------------------------
+    # Загрузка файлов
+    # ------------------------------------------------------------------
+    @app.post("/api/sessions/{session_id}/files")
+    async def upload_file(session_id: str, file: UploadFile) -> dict[str, object]:
+        # Читаем весь файл в память: лимит 100 МБ делает это допустимым,
+        # а потоковая запись с проверкой magic bytes усложнила бы код.
+        content = await file.read()
+        try:
+            stored = uploads.save(file.filename or "file", content, file.content_type)
+        except UploadError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {
+            "path": str(stored.path),
+            "url": stored.url_path,
+            "kind": stored.kind,
+            "name": stored.original_name,
+        }
+
+    # ------------------------------------------------------------------
+    # Отправка сообщения + SSE-стрим ответа
+    # ------------------------------------------------------------------
+    @app.post("/api/sessions/{session_id}/messages")
+    async def send_message(session_id: str, body: ChatRequest) -> StreamingResponse:
+        """Запускает ход диалога и стримит токены ответом SSE.
+
+        Почему Burr крутится ЦЕЛИКОМ в одном worker-потоке?
+        Это обход бага Burr 0.43.0: внутри ``call_post`` стоит
+        ``_run_call_var.get(dict)`` — в default передан ТИП dict вместо {}.
+        Contextvar устанавливается в потоке, вызвавшем stream_result, но
+        starlette исполняет каждый ``next()`` синхронного генератора в
+        threadpool-ПOTOKE с другим контекстом → contextvar=None →
+        ``app.uid in dict`` → TypeError. Решение: весь стрим (построение
+        графа + итерация контейнера) выполняется в ОДНОМ потоке через
+        asyncio.to_thread, а токены складываются в asyncio.Queue,
+        которую асинхронный генератор читает и отдаёт клиенту.
+
+        Побочный плюс: SQLite-персистор создаётся в том же потоке, где
+        используется (sqlite3 требует этого).
+        """
+        # Пустое сообщение допустимо при continue_discussion (ход из
+        # настроек группы) и start_discussion (пустая отправка в
+        # групповом чате = старт дискуссии). В остальных случаях — 400.
+        if not body.prompt.strip() and not (body.continue_discussion or body.start_discussion):
+            raise HTTPException(status_code=400, detail="Пустое сообщение")
+
+        # Тип сессии нужен worker'у: в групповом режиме первый ход
+        # записывает mode="group" в state (read_prompt принимает mode
+        # как input). Классический режим его просто игнорирует.
+        session_meta = sessions.load_history(session_id)
+        session_mode = session_meta.mode if session_meta is not None else "classic"
+
+        queue: asyncio.Queue = asyncio.Queue()
+        _sentinel = object()  # сигнал «поток закончил работу»
+
+        def worker() -> None:
+            """Весь блокирующий Burr — в одном потоке, один контекст."""
+            from burr.core.persistence import SQLitePersister
+
+            # Персистор создаётся ЗДЕСЬ: sqlite3-соединение привязано
+            # к создавшему его потоку (sqlite3.check_same_thread).
+            request_persister = SQLitePersister.from_values(
+                db_path=str(settings.db_path), table_name="burr_state"
+            )
+            request_persister.initialize()
+
+            try:
+                app_graph = build_streaming_application(
+                    settings, chat_client, request_persister, session_id, search_provider
+                )
+                node, container = app_graph.stream_result(
+                    halt_after=["stream_llm", "stream_group", "finish"],
+                    inputs={
+                        "prompt": body.prompt,
+                        "attachments": body.attachments,
+                        "use_search": body.use_search,
+                        "mode": session_mode,
+                        # Групповой чат: ход «продолжить дискуссию» без
+                        # сообщения пользователя (из настроек группы).
+                        "continue_discussion": body.continue_discussion,
+                        # Групповой чат: старт дискуссии с пустой
+                        # отправки (первый ход по режиму speaker_mode).
+                        "start_discussion": body.start_discussion,
+                    },
+                )
+                if node is None:
+                    queue.put_nowait(("error", "Граф не знает, куда идти"))
+                    return
+                if node.name == "finish":
+                    queue.put_nowait(("done", {"turns": 0}))
+                    return
+
+                # Итерация контейнера и stream_result — в одном потоке,
+                # поэтому contextvar Burr установлен и баг не проявляется.
+                # Контейнер отдаёт два вида результатов: {"token": ...}
+                # (ответ) и {"reasoning": ...} («размышления» модели при
+                # reasoning_effort > none). Оба идут в очередь как события.
+                # В групповом режиме добавляются persona_start /
+                # persona_token / persona_done — UI рисует отдельный
+                # «пузырь» на каждую реплику собеседника.
+                for result in container:
+                    token = result.get("token")
+                    if token:
+                        queue.put_nowait(("token", token))
+                    reasoning = result.get("reasoning")
+                    if reasoning:
+                        queue.put_nowait(("reasoning", reasoning))
+                    # События поиска: «найдено N результатов» или ошибка
+                    # поиска (graceful degradation — ход продолжается).
+                    search_info = result.get("search")
+                    if search_info:
+                        queue.put_nowait(("search", search_info))
+                    search_error = result.get("search_error")
+                    if search_error:
+                        queue.put_nowait(("search_error", search_error))
+                    # События группового чата: начало/токены/конец реплики.
+                    persona_start = result.get("persona_start")
+                    if persona_start:
+                        queue.put_nowait(("persona_start", persona_start))
+                    persona_token = result.get("persona_token")
+                    if persona_token:
+                        queue.put_nowait(("persona_token", persona_token))
+                    persona_done = result.get("persona_done")
+                    if persona_done:
+                        queue.put_nowait(("persona_done", persona_done))
+
+                _final, state = container.get()
+                history = state.get("history", [])
+                # Счётчики персон для фронтенда: панель карточек
+                # обновляет остатки реплик по событию done (иначе
+                # счётчики на карточках «застывают» после хода).
+                personas_state = state.get("personas", [])
+                counters = {
+                    str(p.get("id", "")): int(p.get("counter", 0))
+                    for p in personas_state
+                    if isinstance(p, dict)
+                }
+                queue.put_nowait(("done", {"turns": len(history), "counters": counters}))
+            except LLMError as exc:
+                logger.error("Stream failed for session %s: %s", session_id, exc)
+                queue.put_nowait(("error", str(exc)))
+            except Exception:
+                # Неизвестная ошибка: логируем полностью, клиенту —
+                # общее сообщение (не раскрываем внутренности).
+                logger.exception("Unexpected error in stream for %s", session_id)
+                queue.put_nowait(("error", "Внутренняя ошибка сервера"))
+            finally:
+                queue.put_nowait(_sentinel)
+
+        async def sse_generator():
+            # Worker стартует в отдельном потоке; event loop свободен.
+            # Если клиент отключится, генератор отменится — worker
+            # доработает в фон и его результаты просто соберёт GC
+            # (очистка Burr в этом случае не критична: шаг будет
+            # повторён при следующем открытии сессии).
+            task = asyncio.create_task(asyncio.to_thread(worker))
+            try:
+                while True:
+                    item = await queue.get()
+                    if item is _sentinel:
+                        break
+                    kind, payload = item
+                    if kind == "token":
+                        yield _sse({"type": "token", "text": payload})
+                    elif kind == "reasoning":
+                        yield _sse({"type": "reasoning", "text": payload})
+                    elif kind == "search":
+                        yield _sse({"type": "search", **payload})
+                    elif kind == "search_error":
+                        yield _sse({"type": "search_error", "text": payload})
+                    elif kind == "persona_start":
+                        yield _sse({"type": "persona_start", **payload})
+                    elif kind == "persona_token":
+                        yield _sse({"type": "persona_token", **payload})
+                    elif kind == "persona_done":
+                        yield _sse({"type": "persona_done", **payload})
+                    elif kind == "error":
+                        yield _sse({"type": "error", "text": payload})
+                    elif kind == "done":
+                        yield _sse({"type": "done", **payload})
+            finally:
+                # Отмена при обрыве соединения: ждём завершения worker,
+                # чтобы не оставить висящий поток (shield не нужен —
+                # worker сам по себе безопасен).
+                if not task.done():
+                    task.cancel()
+
+        return StreamingResponse(
+            sse_generator(),
+            media_type="text/event-stream",
+            headers={
+                # Заголовки, отключающие буферизацию прокси:
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",  # nginx
+            },
+        )
+
+    return app
+
+
+def _sse(data: dict[str, object]) -> str:
+    """Форматирует одно событие в формате Server-Sent Events.
+
+    Спецификация SSE требует: строка "data: <payload>" и ПУСТАЯ строка
+    в конце (двойной перевод строки) — это граница события. Payload
+    сериализуем в JSON, поэтому кавычки и переводы строк внутри
+    текста безопасны.
+    """
+    return f"data: {json.dumps(data, ensure_ascii=False)}\n\n"

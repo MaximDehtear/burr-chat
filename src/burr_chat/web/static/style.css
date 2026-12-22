@@ -1,0 +1,763 @@
+/* ============================================================
+   burr-chat — стили. Тёмная тема, «как в современных чатах».
+   Переменные через :root — менять палитру в одном месте.
+   ============================================================ */
+
+:root {
+  --bg: #0f1117;
+  --bg-sidebar: #161a23;
+  --bg-input: #1c212e;
+  --bg-bubble-user: #2b6cb0;
+  --bg-bubble-bot: #1c212e;
+  --border: #2a3040;
+  --text: #e6e9f0;
+  --text-dim: #8b93a7;
+  --accent: #4f8ef7;
+  --danger: #e5484d;
+  --radius: 12px;
+}
+
+* { box-sizing: border-box; }
+
+html, body {
+  margin: 0;
+  height: 100%;
+  background: var(--bg);
+  color: var(--text);
+  font-family: "Segoe UI", system-ui, -apple-system, sans-serif;
+  font-size: 15px;
+}
+
+.layout {
+  display: flex;
+  height: 100vh;
+}
+
+/* ---------- Сайдбар ---------- */
+.sidebar {
+  width: 280px;
+  min-width: 280px;
+  background: var(--bg-sidebar);
+  border-right: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+}
+
+.sidebar-header {
+  padding: 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  border-bottom: 1px solid var(--border);
+}
+
+.logo { font-weight: 700; font-size: 16px; }
+
+.btn-new {
+  background: var(--accent);
+  color: #fff;
+  border: none;
+  border-radius: var(--radius);
+  padding: 9px;
+  cursor: pointer;
+  font-size: 14px;
+  font-weight: 600;
+}
+.btn-new:hover { filter: brightness(1.1); }
+
+.session-list {
+  flex: 1;
+  overflow-y: auto;
+  padding: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.session-item {
+  padding: 10px 12px;
+  border-radius: 10px;
+  cursor: pointer;
+  border: 1px solid transparent;
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  position: relative;
+}
+.session-item:hover { background: var(--bg-input); }
+.session-item.active {
+  background: var(--bg-input);
+  border-color: var(--accent);
+}
+/* Текстовая часть: заголовок + мета, с отступом под кнопку удаления. */
+.session-item .session-text {
+  flex: 1;
+  min-width: 0;
+  padding-right: 24px;
+}
+.session-item .title {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.session-item .meta {
+  font-size: 12px;
+  color: var(--text-dim);
+  margin-top: 2px;
+}
+
+/* Выбранная сессия (Ctrl+клик) — подсветка рамкой. */
+.session-item.selected {
+  border-color: var(--danger);
+  background: rgba(229, 72, 77, 0.08);
+}
+
+/* Кнопка удаления сессии: справа, появляется при наведении. */
+.btn-delete {
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  background: none;
+  border: none;
+  color: var(--text-dim);
+  cursor: pointer;
+  font-size: 13px;
+  padding: 2px 4px;
+  border-radius: 6px;
+  opacity: 0;
+  transition: opacity 0.12s;
+}
+.session-item:hover .btn-delete { opacity: 1; }
+.btn-delete:hover { color: var(--danger); background: rgba(229, 72, 77, 0.12); }
+
+/* Панель массового удаления внизу сайдбара. */
+.bulk-delete-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 14px;
+  border-top: 1px solid var(--border);
+  font-size: 13px;
+}
+.bulk-delete-bar[hidden] { display: none; }
+
+.btn-bulk-delete {
+  background: var(--danger);
+  color: #fff;
+  border: none;
+  border-radius: 8px;
+  padding: 7px 12px;
+  cursor: pointer;
+  font-size: 13px;
+  font-weight: 600;
+}
+.btn-bulk-delete:hover { filter: brightness(1.1); }
+
+.sidebar-footer {
+  padding: 10px 14px;
+  border-top: 1px solid var(--border);
+  font-size: 12px;
+  color: var(--text-dim);
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.status-dot {
+  width: 8px; height: 8px;
+  border-radius: 50%;
+  background: var(--danger);
+  display: inline-block;
+}
+.status-dot.ok { background: #30a46c; }
+
+/* ---------- Чат ---------- */
+.chat {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.chat-header {
+  padding: 14px 20px;
+  border-bottom: 1px solid var(--border);
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+/* Кнопки в шапке чата: ＋ собеседник и 👥 настройки группы.
+   Видны только в групповом чате (управляет app.js через hidden). */
+.chat-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+.btn-add-persona, .btn-group-settings {
+  width: 34px;
+  height: 34px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--bg-input);
+  color: var(--text);
+  cursor: pointer;
+  font-size: 15px;
+}
+.btn-add-persona:hover, .btn-group-settings:hover { border-color: var(--accent); }
+/* Активное состояние кнопки-тумблера (панель карточек видна). */
+.btn-group-settings.active {
+  border-color: var(--accent);
+  background: rgba(79, 142, 247, 0.15);
+}
+
+.messages {
+  flex: 1;
+  overflow-y: auto;
+  padding: 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.msg {
+  max-width: 78%;
+  padding: 10px 14px;
+  border-radius: var(--radius);
+  line-height: 1.55;
+  word-wrap: break-word;
+}
+.msg.user {
+  align-self: flex-end;
+  background: var(--bg-bubble-user);
+  border-bottom-right-radius: 4px;
+}
+.msg.bot {
+  align-self: flex-start;
+  background: var(--bg-bubble-bot);
+  border: 1px solid var(--border);
+  border-bottom-left-radius: 4px;
+}
+.msg.error {
+  align-self: center;
+  background: transparent;
+  border: 1px solid var(--danger);
+  color: var(--danger);
+  font-size: 13px;
+}
+
+/* Реплика AI-собеседника (групповой чат): левый акцент + свой цвет.
+   --persona-color задаёт «оттенок» карточки; по умолчанию — акцент. */
+.msg.persona {
+  align-self: flex-start;
+  background: var(--bg-bubble-bot);
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--persona-color, var(--accent));
+  border-bottom-left-radius: 4px;
+}
+/* Markdown внутри реплики собеседника — те же правила, что у бота. */
+.msg.persona h1, .msg.persona h2, .msg.persona h3 { margin: 0.6em 0 0.3em; }
+.msg.persona p { margin: 0.4em 0; }
+.msg.persona pre {
+  background: #0d1017;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 10px 12px;
+  overflow-x: auto;
+}
+.msg.persona code {
+  background: #0d1017;
+  border-radius: 4px;
+  padding: 1px 5px;
+  font-family: Consolas, monospace;
+  font-size: 13px;
+}
+.msg.persona ul, .msg.persona ol { margin: 0.4em 0; padding-left: 1.4em; }
+.msg.persona a { color: var(--accent); }
+
+/* Шапка сообщения: имя автора + время (групповой чат и «Вы»). */
+.msg-header {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  margin-bottom: 4px;
+}
+.msg-author {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--persona-color, var(--accent));
+}
+.msg.user .msg-author { color: #bcd4f7; }
+.msg-time {
+  font-size: 11px;
+  color: var(--text-dim);
+}
+
+/* Markdown внутри сообщения бота */
+.msg.bot h1, .msg.bot h2, .msg.bot h3 { margin: 0.6em 0 0.3em; }
+.msg.bot p { margin: 0.4em 0; }
+.msg.bot pre {
+  background: #0d1017;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 10px 12px;
+  overflow-x: auto;
+}
+.msg.bot code {
+  background: #0d1017;
+  border-radius: 4px;
+  padding: 1px 5px;
+  font-family: Consolas, monospace;
+  font-size: 13px;
+}
+.msg.bot pre code { padding: 0; background: none; }
+.msg.bot ul, .msg.bot ol { margin: 0.4em 0; padding-left: 1.4em; }
+.msg.bot blockquote {
+  margin: 0.4em 0;
+  padding-left: 10px;
+  border-left: 3px solid var(--accent);
+  color: var(--text-dim);
+}
+.msg.bot a { color: var(--accent); }
+.msg.bot table { border-collapse: collapse; margin: 0.5em 0; }
+.msg.bot th, .msg.bot td { border: 1px solid var(--border); padding: 4px 8px; }
+
+/* Вложения в сообщении */
+.msg .attachment { margin-top: 8px; }
+.msg .attachment img {
+  max-width: 260px;
+  max-height: 260px;
+  border-radius: 8px;
+  display: block;
+}
+.msg .attachment video {
+  max-width: 320px;
+  max-height: 240px;
+  border-radius: 8px;
+  display: block;
+}
+.msg .attachment .file-name {
+  font-size: 12px;
+  color: var(--text-dim);
+  margin-top: 4px;
+}
+
+/* Карточка произвольного файла (kind="file"): ссылка «скачать». */
+.file-card {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  background: var(--bg-input);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 8px 12px;
+  color: var(--text);
+  text-decoration: none;
+  max-width: 100%;
+}
+.file-card:hover { border-color: var(--accent); }
+.file-card .file-icon { font-size: 18px; }
+.file-card .file-label {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-size: 13px;
+}
+
+/* Превью прикреплённых файлов перед отправкой */
+.attachments-preview {
+  display: flex;
+  gap: 8px;
+  padding: 0 20px;
+  flex-wrap: wrap;
+}
+.attachments-preview:empty { display: none; }
+.attachment-chip {
+  position: relative;
+  background: var(--bg-input);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 6px 10px;
+  font-size: 13px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.attachment-chip img {
+  width: 36px; height: 36px;
+  object-fit: cover;
+  border-radius: 4px;
+}
+.attachment-chip .remove {
+  cursor: pointer;
+  color: var(--text-dim);
+  border: none;
+  background: none;
+  font-size: 14px;
+}
+.attachment-chip .remove:hover { color: var(--danger); }
+
+/* ---------- Форма ввода ---------- */
+.chat-form {
+  display: flex;
+  align-items: flex-end;
+  gap: 8px;
+  padding: 14px 20px;
+  border-top: 1px solid var(--border);
+}
+
+.btn-attach, .btn-send, .btn-search {
+  background: var(--bg-input);
+  border: 1px solid var(--border);
+  color: var(--text);
+  border-radius: 10px;
+  width: 42px; height: 42px;
+  cursor: pointer;
+  font-size: 17px;
+  flex-shrink: 0;
+}
+.btn-attach:hover, .btn-send:hover, .btn-search:hover { border-color: var(--accent); }
+.btn-send { background: var(--accent); border-color: var(--accent); color: #fff; }
+.btn-send:disabled { opacity: 0.5; cursor: not-allowed; }
+
+/* Кнопка веб-поиска 🔍: активное состояние подсвечивается. */
+.btn-search.active {
+  border-color: var(--accent);
+  background: rgba(79, 142, 247, 0.18);
+  color: var(--accent);
+}
+
+/* Индикатор «найдено N результатов» над ответом бота. */
+.search-info {
+  align-self: flex-start;
+  max-width: 78%;
+  font-size: 12px;
+  color: var(--text-dim);
+  padding: 4px 10px;
+  border-left: 2px solid var(--accent);
+}
+
+#prompt-input {
+  flex: 1;
+  background: var(--bg-input);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  color: var(--text);
+  padding: 10px 14px;
+  font: inherit;
+  resize: none;
+  max-height: 200px;
+  outline: none;
+}
+#prompt-input:focus { border-color: var(--accent); }
+/* ---------- Настройки ---------- */
+.chat-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.btn-settings {
+  background: none;
+  border: none;
+  color: var(--text-dim);
+  font-size: 18px;
+  cursor: pointer;
+  padding: 4px 8px;
+  border-radius: 8px;
+}
+.btn-settings:hover { background: var(--bg-input); color: var(--text); }
+
+.modal-overlay {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.55);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 100;
+}
+.modal-overlay[hidden] { display: none; }
+
+.modal {
+  background: var(--bg-sidebar);
+  border: 1px solid var(--border);
+  border-radius: 14px;
+  width: min(560px, 92vw);
+  max-height: 86vh;
+  display: flex;
+  flex-direction: column;
+}
+
+.modal-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 14px 18px;
+  border-bottom: 1px solid var(--border);
+}
+.modal-header h2 { margin: 0; font-size: 17px; }
+
+.btn-close {
+  background: none;
+  border: none;
+  color: var(--text-dim);
+  font-size: 16px;
+  cursor: pointer;
+}
+.btn-close:hover { color: var(--text); }
+
+.modal-body {
+  padding: 14px 18px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+.settings-section h3 {
+  margin: 0 0 8px;
+  font-size: 13px;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--accent);
+}
+
+.field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-bottom: 12px;
+}
+.field > span { font-size: 13px; font-weight: 600; }
+.field small { color: var(--text-dim); font-size: 12px; line-height: 1.4; }
+
+.field input, .field select, .field textarea {
+  background: var(--bg-input);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  color: var(--text);
+  padding: 8px 10px;
+  font: inherit;
+  font-size: 13px;
+  outline: none;
+}
+.field input:focus, .field select:focus, .field textarea:focus {
+  border-color: var(--accent);
+}
+
+.settings-section.readonly .info-row {
+  display: flex;
+  gap: 8px;
+  font-size: 13px;
+  margin-bottom: 4px;
+  align-items: baseline;
+}
+.settings-section.readonly code {
+  background: var(--bg-input);
+  padding: 2px 6px;
+  border-radius: 4px;
+  font-size: 12px;
+  word-break: break-all;
+}
+
+.modal-footer {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 12px;
+  padding: 12px 18px;
+  border-top: 1px solid var(--border);
+}
+
+.settings-status { font-size: 13px; color: var(--text-dim); }
+.settings-status.ok { color: #30a46c; }
+.settings-status.error { color: var(--danger); }
+
+.btn-save {
+  background: var(--accent);
+  color: #fff;
+  border: none;
+  border-radius: 10px;
+  padding: 9px 18px;
+  cursor: pointer;
+  font-weight: 600;
+}
+.btn-save:hover { filter: brightness(1.1); }
+
+/* Тело чата: сообщения + вертикальная панель карточек справа.
+   Панель — фиксированная колонка; при скрытии (hidden) сообщения
+   занимают всю ширину (flex: 1 на .messages). */
+.chat-body {
+  flex: 1;
+  display: flex;
+  min-height: 0;
+  overflow: hidden;
+}
+
+/* ---------- Групповой чат ---------- */
+/* Панель карточек собеседников: ВЕРТИКАЛЬНЫЙ столбец справа от чата.
+   Чипы «инициал + имя + счётчик»; активная (печатающая) карточка —
+   зелёная подсветка с пульсацией. */
+.persona-bar {
+  width: 220px;
+  min-width: 220px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 14px 12px;
+  border-left: 1px solid var(--border);
+  background: var(--bg-sidebar);
+  overflow-y: auto;
+}
+.persona-bar[hidden] { display: none; }
+.persona-chip {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--bg-input);
+  font-size: 13px;
+  transition: border-color 0.2s, background 0.2s, box-shadow 0.2s;
+}
+.persona-chip-avatar {
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  background: var(--accent);
+  color: #fff;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 13px;
+  font-weight: 700;
+  flex-shrink: 0;
+}
+.persona-chip-name {
+  font-weight: 600;
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.persona-chip-counter {
+  min-width: 22px;
+  text-align: center;
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--bg-sidebar);
+  border: 1px solid var(--border);
+  color: var(--text-dim);
+  font-size: 11px;
+  font-weight: 700;
+  flex-shrink: 0;
+}
+/* Активная карточка: собеседник печатает — зелёная рамка, фон и
+   мягкая пульсация (анимация только для .active — не мешает скроллу). */
+.persona-chip.active {
+  border-color: #30a46c;
+  background: rgba(48, 164, 108, 0.12);
+  box-shadow: 0 0 0 1px rgba(48, 164, 108, 0.35);
+  animation: persona-pulse 1.2s ease-in-out infinite;
+}
+.persona-chip.active .persona-chip-counter {
+  border-color: #30a46c;
+  color: #30a46c;
+}
+@keyframes persona-pulse {
+  0%, 100% { box-shadow: 0 0 0 1px rgba(48, 164, 108, 0.35); }
+  50% { box-shadow: 0 0 0 3px rgba(48, 164, 108, 0.18); }
+}
+
+/* Кнопка «Групповой чат» в сайдбаре: второй акцентный стиль. */
+.sidebar-actions { display: flex; flex-direction: column; gap: 8px; }
+.btn-new-group {
+  background: transparent;
+  color: var(--accent);
+  border: 1px solid var(--accent);
+  border-radius: var(--radius);
+  padding: 8px;
+  cursor: pointer;
+  font-size: 13px;
+  font-weight: 600;
+}
+.btn-new-group:hover { background: rgba(79, 142, 247, 0.12); }
+
+/* Ряд поля с кнопкой (имя + 🎲, счётчик + «Добавить»). */
+.field-row { display: flex; gap: 8px; align-items: stretch; }
+.field-row input { flex: 1; }
+.btn-dice {
+  width: 40px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--bg-input);
+  cursor: pointer;
+  font-size: 16px;
+}
+.btn-dice:hover { border-color: var(--accent); }
+.btn-cancel {
+  background: transparent;
+  color: var(--text-dim);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 9px 18px;
+  cursor: pointer;
+  font-weight: 600;
+}
+.btn-cancel:hover { border-color: var(--text-dim); color: var(--text); }
+
+/* Карточки собеседников в модалке настроек группы. */
+.persona-cards { display: flex; flex-direction: column; gap: 8px; }
+.persona-cards-empty { color: var(--text-dim); font-size: 13px; }
+.persona-card {
+  background: var(--bg-input);
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--accent);
+  border-radius: 10px;
+  padding: 10px 12px;
+}
+.persona-card-name { font-weight: 700; font-size: 14px; }
+.persona-card-character {
+  color: var(--text-dim);
+  font-size: 12px;
+  margin-top: 3px;
+  line-height: 1.4;
+}
+.persona-card-counter {
+  margin-top: 6px;
+  font-size: 12px;
+  color: var(--accent);
+  font-weight: 600;
+}
+
+/* ---------- Reasoning блок в чате ---------- */
+details.reasoning {
+  align-self: flex-start;
+  max-width: 78%;
+  background: var(--bg-sidebar);
+  border: 1px dashed var(--border);
+  border-radius: 10px;
+  padding: 6px 12px;
+  font-size: 13px;
+  color: var(--text-dim);
+}
+details.reasoning summary { cursor: pointer; user-select: none; }
+details.reasoning .reasoning-text {
+  margin-top: 6px;
+  white-space: pre-wrap;
+  line-height: 1.5;
+}
+/* Полос прокрутки в тон теме */
+::-webkit-scrollbar { width: 8px; }
+::-webkit-scrollbar-thumb { background: var(--border); border-radius: 4px; }

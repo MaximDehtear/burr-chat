@@ -1,0 +1,232 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>burr-chat</title>
+  <link rel="stylesheet" href="/static/style.css?v=6">
+</head>
+<body>
+  <div class="layout">
+    <!-- Сайдбар: список сессий -->
+    <aside class="sidebar">
+      <div class="sidebar-header">
+        <span class="logo">🐝 burr-chat</span>
+        <div class="sidebar-actions">
+          <button id="new-session" class="btn-new" title="Новая сессия">＋ Новый чат</button>
+          <button id="new-group-btn" class="btn-new-group" title="Новый групповой чат с AI-собеседниками">👥 Групповой</button>
+        </div>
+      </div>
+      <nav id="session-list" class="session-list" aria-label="Сессии"></nav>
+      <!-- Панель массового удаления: видна при выборе чекбоксов -->
+      <div id="bulk-delete-bar" class="bulk-delete-bar" hidden>
+        <span>Выбрано: <b id="bulk-count">0</b></span>
+        <button id="bulk-delete-btn" class="btn-bulk-delete">🗑 Удалить выбранные</button>
+      </div>
+      <div class="sidebar-footer">
+        <span id="status-dot" class="status-dot"></span>
+        <span id="status-text">подключение…</span>
+      </div>
+    </aside>
+
+    <!-- Основная область чата -->
+    <main class="chat">
+      <header class="chat-header">
+        <span id="chat-title">Выберите или создайте сессию</span>
+        <div class="chat-header-actions">
+          <!-- Кнопки видны только в групповом чате (управляет app.js) -->
+          <button id="add-persona-btn" class="btn-add-persona" title="Добавить собеседника" hidden>＋</button>
+          <button id="group-settings-btn" class="btn-group-settings" title="Настройки группового чата" hidden>👥</button>
+          <button id="persona-bar-toggle" class="btn-group-settings active" title="Скрыть карточки собеседников" hidden>🪪</button>
+          <button id="settings-btn" class="btn-settings" title="Настройки">⚙️</button>
+        </div>
+      </header>
+
+      <div class="chat-body">
+        <div id="messages" class="messages" aria-live="polite"></div>
+
+        <!-- Панель карточек собеседников (групповой чат): вертикальный
+             столбец справа. Имя + остаток реплик; активная (печатающая)
+             карточка подсвечивается зелёным. Скрывается кнопкой 🪪 в
+             шапке; состояние — в localStorage. -->
+        <aside id="persona-bar" class="persona-bar" hidden></aside>
+      </div>
+
+      <div id="attachments-preview" class="attachments-preview"></div>
+
+      <form id="chat-form" class="chat-form">
+        <button type="button" id="attach-btn" class="btn-attach" title="Прикрепить файл">📎</button>
+        <button type="button" id="search-btn" class="btn-search" title="Разрешить модели поиск в интернете (если вопрос требует актуальных данных)">🔍</button>
+        <input type="file" id="file-input" multiple hidden>
+        <textarea id="prompt-input" rows="1"
+                  placeholder="Напишите сообщение… (Enter — отправить, Shift+Enter — новая строка)"></textarea>
+        <button type="submit" id="send-btn" class="btn-send" title="Отправить">➤</button>
+      </form>
+    </main>
+  </div>
+
+  <!-- Модалка настроек -->
+  <div id="settings-modal" class="modal-overlay" hidden>
+    <div class="modal">
+      <div class="modal-header">
+        <h2>⚙️ Настройки</h2>
+        <button id="settings-close" class="btn-close" title="Закрыть">✕</button>
+      </div>
+      <div class="modal-body">
+        <section class="settings-section">
+          <h3>Модель</h3>
+          <label class="field">
+            <span>Имя модели</span>
+            <input type="text" id="set-model" placeholder="Qwen4-35B-A3B-1M-vision-video">
+            <small>Какая модель загружена на сервере инференса (см. /v1/models).</small>
+          </label>
+          <label class="field">
+            <span>Reasoning effort</span>
+            <select id="set-effort">
+              <option value="none">none — без размышлений, самый быстрый</option>
+              <option value="low">low — минимальное «размышление»</option>
+              <option value="medium">medium — баланс (по умолчанию)</option>
+              <option value="high">high — глубокое «размышление», медленнее</option>
+            </select>
+            <small>Насколько модель «думает» перед ответом. Higher = точнее на сложных задачах, но медленнее и дороже по токенам.</small>
+          </label>
+        </section>
+
+        <section class="settings-section">
+          <h3>Генерация</h3>
+          <label class="field">
+            <span>Максимум токенов ответа</span>
+            <input type="number" id="set-max-tokens" min="1" step="100">
+            <small>Жёсткий лимит длины ответа. 25000 ≈ очень длинный ответ.</small>
+          </label>
+          <label class="field">
+            <span>Системный промпт</span>
+            <textarea id="set-system-prompt" rows="3"></textarea>
+            <small>Инструкция, задающая поведение модели (кто она, как отвечает).</small>
+          </label>
+        </section>
+
+        <section class="settings-section">
+          <h3>Контекст</h3>
+          <label class="field">
+            <span>Ходов в контексте</span>
+            <input type="number" id="set-context-turns" min="1" step="1">
+            <small>Сколько последних ходов диалога отправляется модели. Больше = лучше помнит, но больше токенов на запрос.</small>
+          </label>
+        </section>
+
+        <section class="settings-section">
+          <h3>🔍 Веб-поиск (SearXNG)</h3>
+          <label class="field">
+            <span>URL инстанса SearXNG</span>
+            <input type="text" id="set-searxng-url" placeholder="http://192.168.0.155:8081">
+            <small>Адрес self-hosted SearXNG. Пусто = поиск выключен. Кнопка «🔍» у поля ввода включает поиск для конкретного сообщения.</small>
+          </label>
+          <label class="field">
+            <span>Результатов на запрос</span>
+            <input type="number" id="set-search-max" min="1" max="20" step="1">
+            <small>Сколько результатов поиска подмешивать модели. Больше = полнее картина, но больше токенов.</small>
+          </label>
+          <label class="field">
+            <span>Символов в сниппете</span>
+            <input type="number" id="set-search-snippet" min="100" step="50">
+            <small>Длина обрезки сниппета каждого результата. Защита контекста модели.</small>
+          </label>
+        </section>
+
+        <section class="settings-section readonly">
+          <h3>Инфраструктура (только чтение)</h3>
+          <div class="info-row"><span>Сервер LLM:</span> <code id="info-base-url"></code></div>
+          <div class="info-row"><span>Проект трекера:</span> <code id="info-tracker"></code></div>
+          <div class="info-row"><span>База сессий:</span> <code id="info-db"></code></div>
+          <div class="info-row"><span>Лимит загрузки:</span> <code id="info-upload"></code></div>
+          <small>Эти параметры задаются при запуске (env-переменные) и не меняются из UI.</small>
+        </section>
+      </div>
+      <div class="modal-footer">
+        <span id="settings-status" class="settings-status"></span>
+        <button id="settings-save" class="btn-save">Сохранить</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Модалка добавления собеседника (групповой чат) -->
+  <div id="persona-modal" class="modal-overlay" hidden>
+    <div class="modal">
+      <div class="modal-header">
+        <h2>＋ Новый собеседник</h2>
+        <button id="persona-close" class="btn-close" title="Закрыть">✕</button>
+      </div>
+      <div class="modal-body">
+        <label class="field">
+          <span>Имя</span>
+          <div class="field-row">
+            <input type="text" id="persona-name" placeholder="Например: Анна">
+            <button type="button" id="persona-dice" class="btn-dice" title="Сгенерировать имя и характер заново">🎲</button>
+          </div>
+          <small>Имя генерируется автоматически; можно изменить вручную.</small>
+        </label>
+        <label class="field">
+          <span>Характер (системный промпт)</span>
+          <textarea id="persona-character" rows="6"></textarea>
+          <small>Кто этот собеседник, как он говорит и что любит. Можно отредактировать.</small>
+        </label>
+        <label class="field">
+          <span>Стартовый текст</span>
+          <textarea id="persona-starter" rows="3" placeholder="Текст, с которого собеседник начнёт общение (необязательно)"></textarea>
+          <small>Если заполнено — это первое сообщение собеседника появится в чате сразу после добавления.</small>
+        </label>
+      </div>
+      <div class="modal-footer">
+        <span id="persona-status" class="settings-status"></span>
+        <button id="persona-cancel" class="btn-cancel">Отмена</button>
+        <button id="persona-add" class="btn-save">Добавить</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Модалка настроек группового чата -->
+  <div id="group-modal" class="modal-overlay" hidden>
+    <div class="modal">
+      <div class="modal-header">
+        <h2>👥 Групповой чат</h2>
+        <button id="group-close" class="btn-close" title="Закрыть">✕</button>
+      </div>
+      <div class="modal-body">
+        <section class="settings-section">
+          <h3>Счётчик сообщений</h3>
+          <div class="field-row">
+            <input type="number" id="group-counter" min="1" step="1" value="10">
+            <button id="group-counter-add" class="btn-save">Добавить</button>
+          </div>
+          <small>Прибавляет это значение к счётчику реплик КАЖДОГО собеседника. С каждой репликой счётчик убывает; на нуле собеседник молчит.</small>
+        </section>
+        <section class="settings-section">
+          <h3>Порядок реплик</h3>
+          <label class="field">
+            <span>Режим выбора говорящего</span>
+            <select id="speaker-mode">
+              <option value="dispatcher">Диспетчер — модель выбирает, кто говорит дальше</option>
+              <option value="round_robin">По кругу — собеседники отвечают по очереди</option>
+              <option value="random">Случайно — выбирается случайный активный собеседник</option>
+            </select>
+            <small>Кто говорит следующим, когда собеседники общаются между собой.</small>
+          </label>
+        </section>
+        <section class="settings-section">
+          <h3>Собеседники</h3>
+          <div id="persona-cards" class="persona-cards"></div>
+          <small>Карточки собеседников этого чата: имя, характер и остаток реплик.</small>
+        </section>
+      </div>
+      <div class="modal-footer">
+        <span id="group-status" class="settings-status"></span>
+        <button id="group-save" class="btn-save">Готово</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="/static/markdown.js?v=3"></script>
+  <script src="/static/app.js?v=9"></script>
+</body>
+</html>

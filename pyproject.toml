@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "burr-chat"
+version = "0.1.0"
+description = "Burr-based CLI chat application with an OpenAI-compatible backend"
+requires-python = ">=3.10"
+dependencies = [
+    "apache-burr>=0.43.0",
+    "openai>=1.0",
+    # Веб-режим (FastAPI + uvicorn + загрузка файлов + сжатие фото)
+    "fastapi>=0.110",
+    "uvicorn>=0.29",
+    "python-multipart>=0.0.9",
+    "pillow>=10.0",
+]
+
+[project.scripts]
+burr-chat = "burr_chat.__main__:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "W", "UP", "B", "SIM"]

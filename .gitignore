@@ -1,0 +1,34 @@
+# --- Виртуальное окружение ---
+.venv/
+
+# --- Данные времени выполнения ---
+# База сессий Burr (создаётся автоматически при первом запуске)
+*.sqlite
+# Загруженные пользователями файлы (фото/видео)
+uploads/*
+!uploads/.gitkeep
+# Логи трекера Burr
+.burr/
+
+# --- Кэш Python ---
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.ruff_cache/
+.pytest_cache/
+
+# --- IDE ---
+.vscode/
+.idea/
+
+# --- ОС ---
+Thumbs.db
+.DS_Store
+
+# --- Временные файлы ---
+*.log
+test_sid.txt
+debug_*.txt
+debug_*.py

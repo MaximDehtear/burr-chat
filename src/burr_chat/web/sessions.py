@@ -346,7 +346,29 @@ class SessionService:
         if deleted:
             self._delete_files(file_paths)
             logger.info("Deleted session %s (+%d files)", session_id, len(file_paths))
+
+        # 4. Чистим каталог трекера (~/.burr/<project>/<session_id>).
+        # Трекер "local" создаёт директорию на ПЕРВОМ ходе сессии
+        # (graph.json, steps/...). DELETE из БД её не трогает — без
+        # этого шага от удалённой сессии оставались бы «сироты» на
+        # диске, которые накапливаются с каждым удалением.
+        self._delete_tracker_dir(session_id)
         return deleted
+
+    def _delete_tracker_dir(self, session_id: str) -> None:
+        """Удаляет каталог трекера сессии (~/.burr/<project>/<session_id>).
+
+        Почему shutil.rmtree, а не os.remove?
+        Трекер хранит директорию с graph.json и подпапкой steps/ —
+        это дерево, удаляется рекурсивно. Отсутствующий каталог
+        (сессия без единого хода) — не ошибка: ignore_errors=True.
+        """
+        import shutil
+
+        tracker_root = Path.home() / ".burr" / self._settings.tracker_project / session_id
+        if tracker_root.is_dir():
+            shutil.rmtree(tracker_root, ignore_errors=True)
+            logger.info("Deleted tracker dir %s", tracker_root)
 
     def _collect_attachment_paths(self, session_id: str) -> list[Path]:
         """Собирает абсолютные пути всех вложений сессии из её истории.

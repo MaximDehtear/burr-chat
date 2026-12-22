@@ -39,6 +39,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import threading
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, UploadFile
@@ -55,6 +56,64 @@ from burr_chat.web.storage import UploadError, UploadStore
 logger = logging.getLogger(__name__)
 
 _WEB_DIR = Path(__file__).resolve().parent
+
+
+class _ActiveStreams:
+    """Реестр запущенных worker-потоков (генерация) по сессиям.
+
+    Зачем нужен?
+    Пользователь может УДАЛИТЬ чат во время генерации. Worker-поток
+    (asyncio.to_thread) нельзя убить извне — Python не даёт примитивов
+    для принудительного завершения потока. Единственный аккуратный
+    способ — cooperative cancellation: флаг отмены, который worker
+    проверяет в своих точках (итерация контейнера, пауза дискуссии).
+
+    Почему не отмена asyncio-задачи?
+    task.cancel() отменяет только await-точки event loop; worker —
+    отдельный ОС-поток, его cancel() лишь помечает Future. Поток
+    продолжит крутиться до конца. Поэтому флаг + проверки в worker'е.
+
+    Почему dict, а не один глобальный флаг?
+    Формально сервер однопользовательский (один стрим за раз), но
+    bulk-delete и несколько вкладок теоретически могут запустить
+    несколько worker'ов. Ключ = session_id: удаляем конкретную сессию
+    — отменяем ЕЁ стрим, чужие не трогаем.
+
+    Потокобезопасность: set/clear/pop вызываются из event loop
+    (роутеры) и из worker-потока (finally). CPython-словарь с
+    атомарными операциями достаточен; отдельный Lock — перестраховка
+    на случай free-threaded Python.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._flags: dict[str, threading.Event] = {}
+
+    def register(self, session_id: str) -> threading.Event:
+        """Регистрирует worker сессии; возвращает его флаг отмены."""
+        flag = threading.Event()
+        with self._lock:
+            self._flags[session_id] = flag
+        return flag
+
+    def unregister(self, session_id: str) -> None:
+        """Снимает worker сессии с реестра (вызывается в finally)."""
+        with self._lock:
+            self._flags.pop(session_id, None)
+
+    def cancel(self, session_id: str) -> bool:
+        """Ставит флаг отмены worker'у сессии. True, если был найден."""
+        with self._lock:
+            flag = self._flags.get(session_id)
+        if flag is None:
+            return False
+        flag.set()
+        return True
+
+
+# Реестр на всё приложение (создаётся в create_app и замыкается
+# в роутерах/worker'ах — как current_settings).
+_active_streams = _ActiveStreams()
 
 
 class ChatRequest(BaseModel):
@@ -339,7 +398,18 @@ def create_app(settings: Settings, chat_client: ChatClient) -> FastAPI:
         удалённого ресурс — успешная операция (состояние сервера не
         изменилось). Клиенту важно знать «сессии больше нет», а не
         «была ли она вообще». 204 No Content — стандартный ответ.
+
+        Акуратная остановка генерации: если для сессии идёт worker
+        (стрим LLM), сначала ставим ему флаг отмены — worker перестанет
+        читать контейнер и завершится. Только ПОСЛЕ этого удаляем
+        запись из БД: иначе Burr-персистор worker'а попытался бы
+        сохранить шаг в уже удалённую сессию (или, наоборот, удаление
+        прошло бы между шагами worker'а, и он «воскресил» бы сессию).
         """
+        # 1. Отменяем запущенный стрим (если есть). Worker увидит флаг
+        # на следующей итерации контейнера и выйдет сам.
+        _active_streams.cancel(session_id)
+        # 2. Удаляем сессию (БД + файлы).
         sessions.delete_session(session_id)
 
     @app.post("/api/sessions/bulk-delete")
@@ -357,9 +427,15 @@ def create_app(settings: Settings, chat_client: ChatClient) -> FastAPI:
         SQLite-персистор выполняет DELETE по одному запросу на id;
         оборвать всё или ничего здесь не имеет смысла — каждая сессия
         удаляется независимо, а повторный запрос доудалит остаток.
+
+        Акуратная остановка: для каждой сессии сначала отменяем
+        запущенный worker (флаг), потом удаляем — как в DELETE.
         """
         deleted = 0
         for session_id in body.session_ids:
+            # Отменяем стрим сессии, если он идёт (не ждём конца —
+            # worker сам завершится на следующей итерации контейнера).
+            _active_streams.cancel(session_id)
             if sessions.delete_session(session_id):
                 deleted += 1
         return {"deleted": deleted}
@@ -531,6 +607,10 @@ def create_app(settings: Settings, chat_client: ChatClient) -> FastAPI:
 
         queue: asyncio.Queue = asyncio.Queue()
         _sentinel = object()  # сигнал «поток закончил работу»
+        # Флаг отмены: удаляется ли сессия во время генерации. Worker
+        # проверяет его в точках итерации контейнера; stream_group
+        # дополнительно прерывается по interrupt-флагам (пауза/вмешательство).
+        cancel_flag = _active_streams.register(session_id)
 
         def worker() -> None:
             """Весь блокирующий Burr — в одном потоке, один контекст."""
@@ -578,6 +658,15 @@ def create_app(settings: Settings, chat_client: ChatClient) -> FastAPI:
                 # persona_token / persona_done — UI рисует отдельный
                 # «пузырь» на каждую реплику собеседника.
                 for result in container:
+                    # Акуратная остановка при удалении сессии: флаг
+                    # ставит DELETE-роутер. Проверяем на КАЖДОЙ итерации
+                    # контейнера — worker перестаёт читать результаты и
+                    # выходит; Burr-шаг будет помечен failed и при
+                    # следующем открытии сессии повторится (но сессия
+                    # удалена — повторяться нечему).
+                    if cancel_flag.is_set():
+                        logger.info("Stream cancelled (session deleted): %s", session_id)
+                        break
                     token = result.get("token")
                     if token:
                         queue.put_nowait(("token", token))
@@ -624,6 +713,12 @@ def create_app(settings: Settings, chat_client: ChatClient) -> FastAPI:
                 logger.exception("Unexpected error in stream for %s", session_id)
                 queue.put_nowait(("error", "Внутренняя ошибка сервера"))
             finally:
+                # Снимаем worker с реестра (иначе флаг остался бы в
+                # словаре — утечка при каждом ходе) и сигнал «поток
+                # закончил работу». При отмене (сессия удалена)
+                # sentinel не нужен: клиент уже отключился, но кладём
+                # его же — sse_generator может всё ещё ждать.
+                _active_streams.unregister(session_id)
                 queue.put_nowait(_sentinel)
 
         async def sse_generator():

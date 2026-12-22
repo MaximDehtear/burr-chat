@@ -106,9 +106,23 @@ python -m ruff format src
 
 # Проверка документации Burr
 python docs/verify.py
+
+# Сборка сайта документации (локально, для просмотра)
+python tools/build_docs_site.py
+# откройте _site/index.html в браузере
 ```
 
-См. также чек-лист в [`AGENTS.md`](AGENTS.md).
+См. также чек-лист в [`AGENTS.md`](AGENTS.md) и
+[`CONTRIBUTING.md`](CONTRIBUTING.md) (как вносить вклад).
+
+## Документация сайта
+
+Статический сайт документации собирается скриптом
+[`tools/build_docs_site.py`](tools/build_docs_site.py) из markdown-файлов
+(`README.md`, `AGENTS.md`, `docs/*.md`) и публикуется через GitHub Pages
+(workflow [`.github/workflows/docs.yml`](.github/workflows/docs.yml)).
+После мержа в `main` сайт будет доступен по адресу
+`https://maximdehtear.github.io/burr-chat/`.
 
 ## Лицензия
 

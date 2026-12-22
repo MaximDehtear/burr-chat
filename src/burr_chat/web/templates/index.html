@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>burr-chat</title>
-  <link rel="stylesheet" href="/static/style.css?v=6">
+  <link rel="stylesheet" href="/static/style.css?v=7">
 </head>
 <body>
   <div class="layout">
@@ -38,6 +38,10 @@
           <button id="add-persona-btn" class="btn-add-persona" title="Добавить собеседника" hidden>＋</button>
           <button id="group-settings-btn" class="btn-group-settings" title="Настройки группового чата" hidden>👥</button>
           <button id="persona-bar-toggle" class="btn-group-settings active" title="Скрыть карточки собеседников" hidden>🪪</button>
+          <!-- Вмешаться в дискуссию: видно только во время группового хода
+               (управляет app.js: показывается на persona_start, скрывается
+               на done). Прерывает паузу и завершает дискуссию досрочно. -->
+          <button id="interrupt-btn" class="btn-interrupt" title="Вмешаться в дискуссию" hidden>✋ Вмешаться</button>
           <button id="settings-btn" class="btn-settings" title="Настройки">⚙️</button>
         </div>
       </header>
@@ -212,6 +216,11 @@
             </select>
             <small>Кто говорит следующим, когда собеседники общаются между собой.</small>
           </label>
+          <label class="field">
+            <span>Пауза между репликами (мс)</span>
+            <input type="number" id="group-pause" min="0" max="60000" step="500" value="2000">
+            <small>Пауза после каждой реплики собеседника. Даёт «окно», чтобы встрять в разговор: пока идёт пауза, нажмите «Вмешаться» в шапке чата и вставьте своё сообщение. 0 = без паузы.</small>
+          </label>
         </section>
         <section class="settings-section">
           <h3>Собеседники</h3>
@@ -227,6 +236,6 @@
   </div>
 
   <script src="/static/markdown.js?v=3"></script>
-  <script src="/static/app.js?v=9"></script>
+  <script src="/static/app.js?v=10"></script>
 </body>
 </html>

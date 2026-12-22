@@ -136,6 +136,11 @@ class Settings:
     # Без него диспетчер/round-robin могли бы зациклиться на «живых»
     # участниках с большим счётчиком и сжечь весь бюджет ответа.
     group_max_messages_per_turn: int
+    # Пауза между репликами собеседников в групповом чате (мс).
+    # Даёт пользователю «окно» между репликами: можно вставить своё
+    # сообщение (кнопка «Вмешаться» прерывает дискуссию) или просто
+    # следить за разговором в комфортном темпе. 0 = без паузы.
+    group_pause_ms: int
 
     # Допустимые значения reasoning_effort (проверено на сервере).
     REASONING_EFFORTS = ("none", "low", "medium", "high")
@@ -167,6 +172,8 @@ class Settings:
             raise ConfigError("group_default_counter должен быть >= 1")
         if self.group_max_messages_per_turn < 1:
             raise ConfigError("group_max_messages_per_turn должен быть >= 1")
+        if self.group_pause_ms < 0 or self.group_pause_ms > 60_000:
+            raise ConfigError("group_pause_ms должен быть 0..60000")
 
     @classmethod
     def from_env(cls) -> Settings:
@@ -236,4 +243,7 @@ class Settings:
             # защита от бесконечной дискуссии при больших счётчиках.
             group_default_counter=_get_int("GROUP_DEFAULT_COUNTER", 10, minimum=1),
             group_max_messages_per_turn=_get_int("GROUP_MAX_MESSAGES_PER_TURN", 40, minimum=1),
+            # Пауза 2 секунды между репликами (требование пользователя:
+            # «окно», чтобы встрять в разговор). 0 = без паузы.
+            group_pause_ms=_get_int("GROUP_PAUSE_MS", 2000, minimum=0),
         )

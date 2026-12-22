@@ -23,6 +23,7 @@ SQLitePersister потокобезопасен для нашего сценар�
 from __future__ import annotations
 
 import logging
+import threading
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -38,6 +39,31 @@ from burr_chat.personas import Persona
 logger = logging.getLogger(__name__)
 
 PARTITION_KEY_ATTR = "partition_key"
+
+# Позиция записей state, сделанных ВНЕ Burr-хода (add_persona /
+# add_counter / set_speaker_mode): всегда "stream_llm".
+#
+# Почему именно "stream_llm"? Два ограничения, и эта позиция
+# удовлетворяет обоим:
+#
+# 1. RESUME. Burr при старте хода ставит PRIOR_STEP=position
+#    последней записи и вызывает get_next_node(prior_step) — ищет
+#    переход ИЗ этой позиции. Для "stream_llm" в графе есть переход
+#    stream_llm → read_prompt, поэтому resume корректно попадает в
+#    entrypoint. Выдуманная позиция (например "manual") не имеет
+#    исходящих переходов → get_next_node вернёт None →
+#    ValueError "Cannot stream result -- no next action found".
+#
+# 2. UNIQUE. PRIMARY KEY таблицы burr_state =
+#    (partition_key, app_id, sequence_id, position). Мутация берёт
+#    sequence_id = last_seq + 1. Конфликт возможен только если Burr
+#    запишет шаг С ТЕМ ЖЕ sequence_id И ТОЙ ЖЕ позиции. В
+#    групповом режиме Burr-шаги пишут позиции read_prompt /
+#    stream_group — "stream_llm" там не встречается (это действие
+#    классического режима). А две быстрые мутации подряд не
+#    конфликтуют: вторая прочитает last_seq уже увеличенным и
+#    запишет (N+2, "stream_llm") — другой sequence_id.
+MANUAL_POSITION = "stream_llm"
 
 
 def _extract_state(persisted: Any) -> dict[str, Any]:
@@ -86,6 +112,8 @@ class SessionHistory:
     mode: str = "classic"
     personas: list[dict[str, object]] = field(default_factory=list)
     speaker_mode: str = "dispatcher"
+    # Пауза между репликами собеседников (мс, 0 = без паузы).
+    group_pause_ms: int = 0
 
 
 class SessionService:
@@ -94,6 +122,14 @@ class SessionService:
     def __init__(self, settings: Settings, persister: SQLitePersister) -> None:
         self._settings = settings
         self._persister = persister
+        # Лок сериализует ручные мутации state (add_persona/add_counter/
+        # set_speaker_mode) между потоками: HTTP-роутеры стартуют в
+        # threadpool starlette и могут выполнить две мутации одной
+        # сессии параллельно. Без лока — гонка load→save (оба читают
+        # один sequence_id, второй save падает на UNIQUE). Лок НЕ
+        # покрывает Burr-ход (он идёт своим персистором в worker-потоке
+        # и защищён sequencing'ом Burr'а), только наши быстрые мутации.
+        self._mutation_lock = threading.Lock()
 
     # ------------------------------------------------------------------
     # Создание
@@ -124,6 +160,9 @@ class SessionService:
                     "mode": "group",
                     "personas": [],
                     "speaker_mode": "dispatcher",
+                    # Пауза между репликами (мс) — из настроек по
+                    # умолчанию; пользователь меняет в модалке группы.
+                    "group_pause_ms": self._settings.group_pause_ms,
                 }
             )
             self._persister.save(
@@ -252,6 +291,7 @@ class SessionService:
             mode=mode,
             personas=personas,
             speaker_mode=str(state.get("speaker_mode", "dispatcher")),
+            group_pause_ms=int(state.get("group_pause_ms", 0)),
         )
 
     # ------------------------------------------------------------------
@@ -383,11 +423,14 @@ class SessionService:
         Как это записывается в БД?
         Burr-прогон хранит историю шагов (sequence_id × position). Мы не
         можем «проиграть» полный ход ради одной карточки, поэтому пишем
-        ПОСЛЕДНИЙ шаг с обновлённым состоянием: load() берёт строку с
+        запись с обновлённым состоянием: load() берёт строку с
         максимальным sequence_id, так что новое состояние станет
-        актуальным. sequence_id увеличиваем на 1, position — имя
-        последнего действия (или "read_prompt" для пустой сессии).
-        Это осознанный компромисс: state-мутаации вне Burr-хода
+        актуальным. sequence_id увеличиваем на 1, position —
+        MANUAL_POSITION ("stream_llm"; см. докстринг константы:
+        resume должен попасть в read_prompt через переход
+        stream_llm→read_prompt, а UNIQUE не конфликтует с Burr-шагами
+        группового режима).
+        Это осознанный компромисс: state-мутации вне Burr-хода
         (добавление карточки, счётчик) пишутся тем же персистором, но без
         генерации нового шага диалога.
         """
@@ -458,7 +501,6 @@ class SessionService:
         # Сессия уже существует: мутация последнего состояния.
         state = _extract_state(persisted)
         sequence_id = int(persisted.get("sequence_id", 0))
-        position = str(persisted.get("position", "read_prompt"))
         raw_personas = state.get("personas", []) or []
         personas = [Persona.from_dict(p) for p in raw_personas if isinstance(p, dict)]
         personas.append(persona)
@@ -498,14 +540,17 @@ class SessionService:
             }
         ).update(**{k: v for k, v in state.items() if not k.startswith("__")})
         new_state = old_state.update(**updates)
-        self._persister.save(
-            self._settings.tracker_project,
-            session_id,
-            sequence_id + 1,
-            position,
-            new_state,
-            "completed",
-        )
+        # Мутация вне Burr-хода: position="manual" (см. константу),
+        # под локацией — две параллельные мутации не схлопнутся в один PK.
+        with self._mutation_lock:
+            self._persister.save(
+                self._settings.tracker_project,
+                session_id,
+                sequence_id + 1,
+                MANUAL_POSITION,
+                new_state,
+                "completed",
+            )
         logger.info("Added persona %s to session %s", persona.name, session_id)
         return {"persona": persona.to_dict(), "message": message}
 
@@ -515,64 +560,97 @@ class SessionService:
         Возвращает число затронутых персон (0, если сессии нет или в ней
         нет собеседников). Кнопка «Добавить» в настройках группового чата.
         """
-        persisted = self._persister.load(self._settings.tracker_project, session_id)
-        if persisted is None:
-            return 0
-        state = _extract_state(persisted)
-        sequence_id = int(persisted.get("sequence_id", 0))
-        position = str(persisted.get("position", "read_prompt"))
-        raw_personas = state.get("personas", []) or []
-        personas = [Persona.from_dict(p) for p in raw_personas if isinstance(p, dict)]
-        if not personas:
-            return 0
-        from dataclasses import replace
+        with self._mutation_lock:
+            persisted = self._persister.load(self._settings.tracker_project, session_id)
+            if persisted is None:
+                return 0
+            state = _extract_state(persisted)
+            sequence_id = int(persisted.get("sequence_id", 0))
+            raw_personas = state.get("personas", []) or []
+            personas = [Persona.from_dict(p) for p in raw_personas if isinstance(p, dict)]
+            if not personas:
+                return 0
+            from dataclasses import replace
 
-        updated = [replace(p, counter=p.counter + amount) for p in personas]
-        old_state = State(
-            {
-                "history": [],
-                "attachments": [],
-                "mode": "classic",
-                "personas": [],
-                "speaker_mode": "dispatcher",
-            }
-        ).update(**{k: v for k, v in state.items() if not k.startswith("__")})
-        new_state = old_state.update(personas=[p.to_dict() for p in updated])
-        self._persister.save(
-            self._settings.tracker_project,
-            session_id,
-            sequence_id + 1,
-            position,
-            new_state,
-            "completed",
-        )
+            updated = [replace(p, counter=p.counter + amount) for p in personas]
+            old_state = State(
+                {
+                    "history": [],
+                    "attachments": [],
+                    "mode": "classic",
+                    "personas": [],
+                    "speaker_mode": "dispatcher",
+                }
+            ).update(**{k: v for k, v in state.items() if not k.startswith("__")})
+            new_state = old_state.update(personas=[p.to_dict() for p in updated])
+            self._persister.save(
+                self._settings.tracker_project,
+                session_id,
+                sequence_id + 1,
+                MANUAL_POSITION,
+                new_state,
+                "completed",
+            )
         logger.info("Added %d to counters of %d personas in %s", amount, len(updated), session_id)
         return len(updated)
 
     def set_speaker_mode(self, session_id: str, speaker_mode: str) -> bool:
         """Сохраняет режим выбора говорящего (dispatcher/round_robin/random)."""
-        persisted = self._persister.load(self._settings.tracker_project, session_id)
-        if persisted is None:
-            return False
-        state = _extract_state(persisted)
-        sequence_id = int(persisted.get("sequence_id", 0))
-        position = str(persisted.get("position", "read_prompt"))
-        old_state = State(
-            {
-                "history": [],
-                "attachments": [],
-                "mode": "classic",
-                "personas": [],
-                "speaker_mode": "dispatcher",
-            }
-        ).update(**{k: v for k, v in state.items() if not k.startswith("__")})
-        new_state = old_state.update(speaker_mode=speaker_mode)
-        self._persister.save(
-            self._settings.tracker_project,
-            session_id,
-            sequence_id + 1,
-            position,
-            new_state,
-            "completed",
-        )
+        with self._mutation_lock:
+            persisted = self._persister.load(self._settings.tracker_project, session_id)
+            if persisted is None:
+                return False
+            state = _extract_state(persisted)
+            sequence_id = int(persisted.get("sequence_id", 0))
+            old_state = State(
+                {
+                    "history": [],
+                    "attachments": [],
+                    "mode": "classic",
+                    "personas": [],
+                    "speaker_mode": "dispatcher",
+                }
+            ).update(**{k: v for k, v in state.items() if not k.startswith("__")})
+            new_state = old_state.update(speaker_mode=speaker_mode)
+            self._persister.save(
+                self._settings.tracker_project,
+                session_id,
+                sequence_id + 1,
+                MANUAL_POSITION,
+                new_state,
+                "completed",
+            )
+        return True
+
+    def set_group_pause_ms(self, session_id: str, pause_ms: int) -> bool:
+        """Сохраняет паузу между репликами собеседников (мс, 0 = без паузы).
+
+        Пауза — «окно» для вмешательства пользователя в дискуссию:
+        пока собеседники «обдумывают» следующую реплику, пользователь
+        может нажать «Вмешаться» и вставить своё сообщение.
+        """
+        with self._mutation_lock:
+            persisted = self._persister.load(self._settings.tracker_project, session_id)
+            if persisted is None:
+                return False
+            state = _extract_state(persisted)
+            sequence_id = int(persisted.get("sequence_id", 0))
+            old_state = State(
+                {
+                    "history": [],
+                    "attachments": [],
+                    "mode": "classic",
+                    "personas": [],
+                    "speaker_mode": "dispatcher",
+                }
+            ).update(**{k: v for k, v in state.items() if not k.startswith("__")})
+            new_state = old_state.update(group_pause_ms=pause_ms)
+            self._persister.save(
+                self._settings.tracker_project,
+                session_id,
+                sequence_id + 1,
+                MANUAL_POSITION,
+                new_state,
+                "completed",
+            )
         return True

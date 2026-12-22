@@ -125,9 +125,16 @@ class PersonaCounterRequest(BaseModel):
 
 
 class GroupSettingsRequest(BaseModel):
-    """Тело PUT-запроса: режим выбора следующего говорящего."""
+    """Тело PUT-запроса: настройки группового чата.
+
+    speaker_mode — режим выбора следующего говорящего
+    (dispatcher/round_robin/random). group_pause_ms — пауза между
+    репликами собеседников в мс (0 = без паузы); опциональна, чтобы
+    старый клиент (только speaker_mode) продолжал работать.
+    """
 
     speaker_mode: str
+    group_pause_ms: int | None = None
 
 
 class SettingsUpdate(BaseModel):
@@ -370,6 +377,8 @@ def create_app(settings: Settings, chat_client: ChatClient) -> FastAPI:
             "mode": history.mode,
             "personas": history.personas,
             "speaker_mode": history.speaker_mode,
+            # Пауза между репликами (мс) — UI показывает в модалке группы.
+            "group_pause_ms": history.group_pause_ms,
         }
 
     # ------------------------------------------------------------------
@@ -426,16 +435,47 @@ def create_app(settings: Settings, chat_client: ChatClient) -> FastAPI:
         return {"affected": affected}
 
     @app.put("/api/sessions/{session_id}/group-settings")
-    async def update_group_settings(session_id: str, body: GroupSettingsRequest) -> dict[str, str]:
-        """Сохраняет режим выбора следующего говорящего."""
+    async def update_group_settings(
+        session_id: str, body: GroupSettingsRequest
+    ) -> dict[str, object]:
+        """Сохраняет настройки группового чата: режим говорящего и паузу.
+
+        group_pause_ms опционален: старый клиент шлёт только
+        speaker_mode — пауза не меняется. Валидация диапазона та же,
+        что в Settings.validate_runtime (0..60000 мс).
+        """
         if body.speaker_mode not in Settings.SPEAKER_MODES:
             raise HTTPException(
                 status_code=400,
                 detail=f"speaker_mode должен быть одним из {', '.join(Settings.SPEAKER_MODES)}",
             )
+        if body.group_pause_ms is not None and (
+            body.group_pause_ms < 0 or body.group_pause_ms > 60_000
+        ):
+            raise HTTPException(status_code=400, detail="group_pause_ms должен быть 0..60000")
         if not sessions.set_speaker_mode(session_id, body.speaker_mode):
             raise HTTPException(status_code=404, detail="Сессия не найдена")
-        return {"speaker_mode": body.speaker_mode}
+        if body.group_pause_ms is not None:
+            sessions.set_group_pause_ms(session_id, body.group_pause_ms)
+        return {"speaker_mode": body.speaker_mode, "group_pause_ms": body.group_pause_ms}
+
+    @app.post("/api/sessions/{session_id}/interrupt")
+    async def interrupt_group(session_id: str) -> dict[str, bool]:
+        """Просит запущенную групповую дискуссию остановиться.
+
+        Кнопка «Вмешаться» во фронтенде: пользователь хочет вставить
+        своё сообщение между репликами собеседников. Флаг проверяется
+        в паузе stream_group (см. application.request_group_interrupt) —
+        дискуссия завершается досрочно, всё сказанное сохраняется.
+
+        Почему 200, а не 404 для несуществующей сессии?
+        Флаг глобальный (одна дискуссия за раз на сервере); если
+        дискуссии нет — просто нечего прерывать, ответ успешен.
+        """
+        from burr_chat.application import request_group_interrupt
+
+        request_group_interrupt()
+        return {"interrupted": True}
 
     # ------------------------------------------------------------------
     # Загрузка файлов

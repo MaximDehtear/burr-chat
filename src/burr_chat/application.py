@@ -30,6 +30,8 @@ from __future__ import annotations
 
 import logging
 import random
+import threading
+import time
 from collections.abc import Generator
 from datetime import datetime, timezone
 from typing import cast
@@ -50,6 +52,37 @@ logger = logging.getLogger(__name__)
 # application.py ради одной строки — намеренное небольшое дублирование
 # ради чистоты слоёв.)
 EXIT_COMMAND = "exit"
+
+# ---------------------------------------------------------------------------
+# Прерывание групповой дискуссии («вмешательство» пользователя)
+# ---------------------------------------------------------------------------
+# Сессия идёт в worker-потоке (asyncio.to_thread); HTTP-роутер живёт в
+# event loop. Единственный способ сказать «стоп» запущенному stream_group
+# — общий флаг. threading.Event: set() из роутера, wait() в цикле паузы.
+#
+# Почему не отмена задачи asyncio? Worker — отдельный ОС-поток, task.cancel()
+# его не прерывает (только помечает). Флаг — единственный надёжный способ.
+#
+# Почему один глобальный Event, а не словарь по сессиям?
+# Сервер однопользовательский (один чат за раз), а «вмешаться» можно
+# только в ТЕКУЩУЮ идущую дискуссию. Словарь добавил бы утечку (ключи
+# сессий) и сложность без выгоды. Сброс — в начале каждого хода.
+_interrupt_event = threading.Event()
+
+
+def request_group_interrupt() -> None:
+    """Просит запущенную групповую дискуссию остановиться.
+
+    Вызывается HTTP-роутером (кнопка «Вмешаться» во фронтенде).
+    Пауза между репликами проверяет флаг и завершает ход досрочно:
+    история и счётчики коммитятся тем же финальным yield, что и обычно.
+    """
+    _interrupt_event.set()
+
+
+def _reset_interrupt() -> None:
+    """Сбрасывает флаг прерывания перед новым ходом (внутреннее)."""
+    _interrupt_event.clear()
 
 
 @action(
@@ -505,6 +538,7 @@ def _pick_next_speaker(
         "continue_discussion",
         "start_discussion",
         "use_search",
+        "group_pause_ms",
     ],
     writes=["history", "personas"],
 )
@@ -565,6 +599,12 @@ def stream_group(state: State, chat_client: ChatClient, search_provider=None) ->
     continue_discussion: bool = bool(state.get("continue_discussion", False))
     start_discussion: bool = bool(state.get("start_discussion", False))
     use_search: bool = bool(state.get("use_search", False))
+    # Пауза между репликами (мс): «окно», чтобы встрять в разговор.
+    # state.get с дефолтом — старые сессии могут не иметь ключа.
+    pause_ms: int = int(state.get("group_pause_ms", chat_client.settings.group_pause_ms))
+    # Флаг прерывания сбрасываем в начале каждого хода: «вмешаться»
+    # можно только в текущую дискуссию, старый флаг не должен срабатывать.
+    _reset_interrupt()
 
     # --- Веб-поиск (один раз за ход, по сообщению пользователя) ---
     # Выполняется только при ОБЫЧНОМ ходе (есть текст): при
@@ -735,6 +775,26 @@ def stream_group(state: State, chat_client: ChatClient, search_provider=None) ->
             spoken_this_phase.add(persona.name)
         messages_generated += 1
         yield {"persona_done": {"persona_id": persona.id}}, None
+
+        # --- Пауза между репликами («окно» для вмешательства) ---
+        # Пользователь просил настраиваемую паузу между карточками:
+        # пока идёт пауза, он может нажать «Вмешаться» (POST
+        # /api/sessions/{id}/interrupt → request_group_interrupt) и
+        # вставить своё сообщение. Пауза проверяет флаг ЕЖЕСЕКУНДНО:
+        # вмешательство прерывает дискуссию почти мгновенно, а не
+        # ждёт конца паузы.
+        if pause_ms > 0 and messages_generated < max_messages:
+            deadline = time.monotonic() + pause_ms / 1000.0
+            while time.monotonic() < deadline:
+                if _interrupt_event.is_set():
+                    break
+                time.sleep(0.1)
+            if _interrupt_event.is_set():
+                # Пользователь вмешался: завершаем дискуссию досрочно.
+                # Финальный yield ниже закоммитит историю и счётчики —
+                # всё сказанное до вмешательства сохранено.
+                logger.info("Group turn interrupted by user after %d messages", messages_generated)
+                break
 
     logger.info(
         "Group turn done: %d persona messages, %d in history",

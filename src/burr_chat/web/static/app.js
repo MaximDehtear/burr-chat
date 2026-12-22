@@ -22,6 +22,9 @@ let searchEnabled = false;
 let currentMode = "classic"; // "classic" | "group"
 let currentPersonas = []; // [{id, name, system_prompt, counter}]
 let currentSpeakerMode = "dispatcher";
+// Пауза между репликами собеседников (мс, 0 = без паузы). Заполняется
+// при открытии сессии; редактируется в модалке настроек группы.
+let currentGroupPauseMs = 0;
 // Видимость панели карточек в главном окне (тумблер 🪪 в шапке).
 // Сохраняется в localStorage: переживает перезагрузку страницы.
 let personaBarVisible = localStorage.getItem("persona-bar-visible") !== "0";
@@ -223,6 +226,7 @@ async function openSession(sessionId, title) {
   currentMode = data.mode || "classic";
   currentPersonas = data.personas || [];
   currentSpeakerMode = data.speaker_mode || "dispatcher";
+  currentGroupPauseMs = data.group_pause_ms || 0;
   updateGroupHeaderButtons();
 
   for (const message of data.messages) {
@@ -634,6 +638,8 @@ async function streamTurn(body) {
             personaBubbles.set(event.persona_id, { div: bubble, text: "" });
             // Панель карточек: активная (печатающая) — зелёная подсветка.
             setActivePersonaChip(event.persona_id);
+            // Дискуссия идёт — показываем кнопку «Вмешаться».
+            showInterruptButton(true);
           } else if (event.type === "persona_token") {
             // Токен реплики собеседника: дописываем в его пузырь.
             const entry = personaBubbles.get(event.persona_id);
@@ -664,6 +670,11 @@ async function streamTurn(body) {
               }
               renderPersonaBar();
             }
+            // Дискуссия закончилась (в т.ч. после вмешательства) —
+            // прячем кнопку «Вмешаться» и восстанавливаем её состояние.
+            showInterruptButton(false);
+            $interruptBtn.disabled = false;
+            $interruptBtn.textContent = "✋ Вмешаться";
           } else if (event.type === "error") {
             appendError(event.text);
           }
@@ -959,6 +970,7 @@ async function openGroupModal() {
   $groupStatus.textContent = "";
   $groupStatus.className = "settings-status";
   $speakerMode.value = currentSpeakerMode;
+  document.getElementById("group-pause").value = currentGroupPauseMs;
   renderPersonaCards();
 }
 
@@ -1063,6 +1075,56 @@ $speakerMode.addEventListener("change", async () => {
   } catch (err) {
     $groupStatus.textContent = "Ошибка: " + err.message;
     $groupStatus.className = "settings-status error";
+  }
+});
+
+// Пауза между репликами (мс): сохраняется при изменении поля (change —
+// после потери фокуса или стрелок у number-input). Значение 0 = без
+// паузы; диапазон 0..60000 валидируется и на клиенте, и на сервере.
+const $groupPause = document.getElementById("group-pause");
+$groupPause.addEventListener("change", async () => {
+  let value = parseInt($groupPause.value, 10);
+  if (isNaN(value) || value < 0) value = 0;
+  if (value > 60000) value = 60000;
+  $groupPause.value = value;
+  try {
+    await api(`/api/sessions/${currentSessionId}/group-settings`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ speaker_mode: currentSpeakerMode, group_pause_ms: value }),
+    });
+    currentGroupPauseMs = value;
+    $groupStatus.textContent =
+      value > 0 ? `✓ Пауза ${value} мс сохранена` : "✓ Пауза отключена";
+    $groupStatus.className = "settings-status ok";
+  } catch (err) {
+    $groupStatus.textContent = "Ошибка: " + err.message;
+    $groupStatus.className = "settings-status error";
+  }
+});
+
+// ---------------- Вмешательство в дискуссию ----------------
+// Кнопка «✋ Вмешаться» в шапке: видна только во время группового хода
+// (показывается на первом persona_start, скрывается на done). POST
+// /api/sessions/{id}/interrupt — серверный флаг прерывает паузу
+// stream_group, дискуссия завершается досрочно (всё сказанное
+// сохраняется). После вмешательства пользователь может написать
+// своё сообщение — оно попадёт в историю как обычный ход.
+const $interruptBtn = document.getElementById("interrupt-btn");
+
+function showInterruptButton(visible) {
+  $interruptBtn.hidden = !visible;
+}
+
+$interruptBtn.addEventListener("click", async () => {
+  if (!currentSessionId) return;
+  try {
+    await api(`/api/sessions/${currentSessionId}/interrupt`, { method: "POST" });
+    // Кнопка скроется на событии done (дискуссия завершится сама).
+    $interruptBtn.disabled = true;
+    $interruptBtn.textContent = "⏳ Останавливаю…";
+  } catch (err) {
+    appendError("Не удалось прервать дискуссию: " + err.message);
   }
 });
 

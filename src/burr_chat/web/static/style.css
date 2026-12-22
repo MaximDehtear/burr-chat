@@ -217,6 +217,21 @@ html, body {
   border-color: var(--accent);
   background: rgba(79, 142, 247, 0.15);
 }
+/* Кнопка «Вмешаться» в дискуссию: видна только во время группового
+   хода (управляет app.js). Оранжевая — «прервать», не «отправить». */
+.btn-interrupt {
+  height: 34px;
+  padding: 0 12px;
+  border-radius: 8px;
+  border: 1px solid #e8a33d;
+  background: rgba(232, 163, 61, 0.15);
+  color: #e8a33d;
+  cursor: pointer;
+  font-size: 13px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.btn-interrupt:hover { background: rgba(232, 163, 61, 0.3); }
 
 .messages {
   flex: 1;

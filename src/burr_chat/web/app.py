@@ -48,7 +48,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from burr_chat.config import Settings
-from burr_chat.llm import ChatClient, LLMError
+from burr_chat.llm import ChatClient, ChatMessage, LLMError
 from burr_chat.personas import generate_character, generate_name, new_persona
 from burr_chat.web.sessions import SessionService
 from burr_chat.web.storage import UploadError, UploadStore
@@ -175,6 +175,24 @@ class AddPersonaRequest(BaseModel):
     system_prompt: str = ""
     # Стартовый текст = первое сообщение собеседника в чате.
     starter_text: str = ""
+
+
+class ImportPersonasRequest(BaseModel):
+    """Тело POST-запроса «Импортировать из файла» (модалка собеседника).
+
+    Пользователь вставляет (или грузит из файла) лог реального чата,
+    где под именами/никами идут сообщения. Сервер отдаёт текст LLM с
+    просьбой найти участников, психологически профилировать каждого и
+    вернуть СТРОГИЙ JSON. Поле ``base_system_prompt`` — общая часть
+    системного промпта из формы «Добавить собеседника»: она приклеивается
+    к характеристике каждого участника, чтобы импортированные персоны не
+    теряли базовые правила группового чата (длина реплик, язык и т.п.).
+    """
+
+    # Текст чата (сырой лог). Может быть большим — сервер обрезает.
+    text: str = ""
+    # Общая часть системного промпта из формы добавления собеседника.
+    base_system_prompt: str = ""
 
 
 class PersonaCounterRequest(BaseModel):
@@ -502,6 +520,104 @@ def create_app(settings: Settings, chat_client: ChatClient) -> FastAPI:
         result = sessions.add_persona(session_id, persona, body.starter_text)
         return result
 
+    @app.post("/api/personas/import")
+    async def import_personas(body: ImportPersonasRequest) -> dict[str, object]:
+        """«Импортировать из файла»: из сырого лога чата — карточки собеседников.
+
+        Пользователь вставляет (или грузит из файла) лог переписки с
+        именами/никами и сообщениями. Текст отдаётся LLM, которая находит
+        реальных участников, психологически профилирует каждого и
+        возвращает СТРОГИЙ JSON. Для каждого участника строится карточка:
+        его профиль склеивается с ОБЩЕЙ частью системного промпта из формы
+        «Добавить собеседника» (``base_system_prompt``), чтобы импортированные
+        персоны не теряли базовые правила группового чата.
+
+        Endpoint НЕ пишет в сессию — это «черновик»: он отдаёт список
+        карточек, а фронтенд показывает их в модалке и добавляет выбранные
+        через обычный POST /personas. Так импорт остаётся предсказуемым и
+        не мутирует state без явного действия пользователя.
+        """
+        text = body.text.strip()
+        if not text:
+            raise HTTPException(status_code=400, detail="Текст чата пуст")
+        # Обрезаем сверху по символам: длинный лог всё равно не влезет в
+        # контекст целиком, а обрыв «с хвоста» сохраняет начало диалога.
+        if len(text) > _IMPORT_MAX_CHARS:
+            text = text[:_IMPORT_MAX_CHARS]
+
+        prompt = _import_analysis_prompt(text, body.base_system_prompt)
+        messages: list[ChatMessage] = [
+            {
+                "role": "system",
+                "content": "Ты — анализатор диалогов. Отвечай только строгим JSON.",
+            },
+            {"role": "user", "content": prompt},
+        ]
+
+        def _analyze() -> str:
+            # chat_client.complete() блокирующий (HTTP к LLM): уводим в
+            # threadpool, чтобы не подвесить event loop (тот же паттерн,
+            # что у Burr-стрима в send_message).
+            return chat_client.complete(messages)
+
+        try:
+            raw = await asyncio.to_thread(_analyze)
+        except LLMError as exc:
+            raise HTTPException(
+                status_code=502,
+                detail=f"Не удалось проанализировать чат: {exc}",
+            ) from exc
+        except ValueError as exc:
+            # LLM вернула не-JSON: это не «наша» ошибка конфигурации, а
+            # сбой формата ответа — переводим в 502 с понятным текстом.
+            raise HTTPException(
+                status_code=502, detail=f"Модель вернула не разобранная: {exc}"
+            ) from exc
+
+        try:
+            parsed = _parse_llm_json(raw)
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=502, detail=f"Модель вернула не разобранная: {exc}"
+            ) from exc
+
+        raw_participants = parsed.get("participants")
+        if not isinstance(raw_participants, list):
+            raw_participants = []
+
+        counter = current_settings[0].group_default_counter
+        language = str(parsed.get("language") or "") or None
+
+        participants: list[dict[str, object]] = []
+        for item in raw_participants:
+            if not isinstance(item, dict):
+                continue
+            name = str(item.get("name", "")).strip()
+            character = str(item.get("character", "")).strip()
+            if not name and not character:
+                continue
+            # Имя-заглушка, если модель не дала его: генерируем читабельное.
+            if not name:
+                name = generate_name({str(p.get("name", "")) for p in participants})
+            # Склеиваем профиль участника с ОБЩЕЙ частью системного промпта.
+            profile = character or "Участник группового чата."
+            system_prompt = f"{profile}\n\n{body.base_system_prompt.strip()}".strip()
+            samples = item.get("sample_messages")
+            sample_list = (
+                [str(s) for s in samples if str(s).strip()] if isinstance(samples, list) else []
+            )
+            participants.append(
+                {
+                    "name": name,
+                    "character": profile,
+                    "system_prompt": system_prompt,
+                    "sample_messages": sample_list,
+                    "counter": counter,
+                }
+            )
+
+        return {"participants": participants, "language": language}
+
     @app.put("/api/sessions/{session_id}/persona-counter")
     async def add_persona_counter(session_id: str, body: PersonaCounterRequest) -> dict[str, int]:
         """Кнопка «Добавить» в настройках группового чата: +N каждому."""
@@ -789,6 +905,107 @@ def _sse(data: dict[str, object]) -> str:
     текста безопасны.
     """
     return f"data: {json.dumps(data, ensure_ascii=False)}\n\n"
+
+
+def _parse_llm_json(raw: str) -> dict[str, object]:
+    """Вытащить JSON-объект из ответа LLM, даже если он обёрнут в текст.
+
+    Модель часто добавляет преамбулу или оборачивает объект в
+    markdown-заборчик. Ищем первую «{» и парсим сбалансированный объект
+    по счётчику скобок (учитывая строки и экранированные кавычки), а не
+    «до последней }» — так корректно работать вложенные объекты и скобки
+    внутри строк.
+    """
+    text = raw.strip()
+    start = text.find("{")
+    if start < 0:
+        raise ValueError("в ответе модели нет JSON-объекта")
+    depth = 0
+    in_string = False
+    escape = False
+    for i in range(start, len(text)):
+        ch = text[i]
+        if in_string:
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                candidate = text[start : i + 1]
+                parsed = json.loads(candidate)
+                if not isinstance(parsed, dict):
+                    raise ValueError("модель вернула не объект")
+                return parsed
+    raise ValueError("JSON-объект в ответе модели не закрыт")
+
+
+# Ограничение на объём текста, который уйдёт в LLM за один импорт.
+# Символьный лимит (а не токенный): он грубее, но не требует токенизатора
+# и защищает и промпт, и кошелёк. 100k символов ≈ десятки тысяч слов чата.
+_IMPORT_MAX_CHARS = 100_000
+
+
+def _import_analysis_prompt(text: str, base_system_prompt: str) -> str:
+    """Собрать промпт для LLM: найти участников чата и профилировать их.
+
+    Задача — из сырого лога чата (имена/ники + сообщения под ними)
+    выделить РЕАЛЬНЫХ участников, для каждого сделать психологический
+    профиль и стиль речи по его собственным сообщениям, и вернуть
+    СТРОГИЙ JSON (без markdown и пояснений). Язык вывода = язык чата.
+    """
+    base = base_system_prompt.strip()
+    if base:
+        base_note = (
+            "Общая базовая часть системного промпта, которую нужно "
+            'ПРИКЛЕИТЬ к характеристике каждого участника:\n"""' + base + '"""'
+        )
+    else:
+        base_note = "Общей базовой части нет — приклей к каждому участнику только его профиль."
+    return f"""Ты — анализатор диалогов. Ниже — сырой лог чата. Под именами или
+никами идут сообщения их авторов.
+
+Твоя задача:
+1. Определить РЕАЛЬНЫХ участников этой переписки (людей/собеседников),
+у которых есть собственные сообщения. Не включай системных ботов,
+уведомления и «залипшие» service-строки.
+2. Для каждого участника собрать его типичные сообщения и сделать
+психологический профиль и стилевую характеристику: темперамент, манера
+речи (длина реплик, сленг, эмодзи, пунктуация), типичные темы,
+эмоциональный тон, отношение к собеседникам. Опирайся на ЕГО сообщения.
+3. Сформулировать для каждого короткий системный промпт-характеристику
+(2-4 предложения), описывающую его характер и манеру общения.
+
+{base_note}
+
+Верни СТРОГО JSON-объект без markdown-заборчиков и без пояснений.
+Схема ответа:
+{{
+  "language": "<ru|en|ro>",
+  "participants": [
+    {{
+      "name": "<имя или ник из лога>",
+      "character": "<психологический профиль и стиль речи>",
+      "sample_messages": ["<1-3 типичные реплики участника>"]
+    }}
+  ]
+}}
+
+Правила: имя бери из лога как есть (ник). Если участников несколько —
+верни всех в порядке появления. Если участников не нашлось — верни
+{{"language": "...", "participants": []}}.
+
+=== ЛОГ ЧАТА ===
+{text}
+=== КОНЕЦ ЛОГА ==="""
 
 
 def _cleanup_deleted_session(persister, settings: Settings, session_id: str) -> None:

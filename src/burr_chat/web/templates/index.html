@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>burr-chat</title>
-  <link rel="stylesheet" href="/static/style.css?v=7">
+  <link rel="stylesheet" href="/static/style.css?v=8">
 </head>
 <body>
   <div class="layout">
@@ -175,6 +175,23 @@
           <textarea id="persona-character" rows="6"></textarea>
           <small>Кто этот собеседник, как он говорит и что любит. Можно отредактировать.</small>
         </label>
+        <section class="import-section" id="persona-import-section">
+          <div class="import-section-head">
+            <h3>Импорт из файла</h3>
+            <button type="button" id="persona-import-toggle" class="btn-import-toggle">📄 Импортировать из файла</button>
+          </div>
+          <div id="persona-import-panel" class="import-panel" hidden>
+            <small class="import-hint">Загрузите или вставьте лог чата с именами и сообщениями. ИИ найдёт участников, составит их психологические профили и добавит их как собеседников (к вашей общей части характера).</small>
+            <div class="field-row">
+              <input type="file" id="persona-import-file" accept=".txt,.md,.log,text/plain">
+              <button type="button" id="persona-import-run" class="btn-import-run">Проанализировать</button>
+            </div>
+            <textarea id="persona-import-text" rows="5" placeholder="Или вставьте текст чата сюда…"></textarea>
+            <div id="persona-import-status" class="settings-status"></div>
+            <div id="persona-import-results" class="import-results" hidden></div>
+          </div>
+        </section>
+
         <label class="field">
           <span>Стартовый текст</span>
           <textarea id="persona-starter" rows="3" placeholder="Текст, с которого собеседник начнёт общение (необязательно)"></textarea>
@@ -236,6 +253,6 @@
   </div>
 
   <script src="/static/markdown.js?v=3"></script>
-  <script src="/static/app.js?v=10"></script>
+  <script src="/static/app.js?v=11"></script>
 </body>
 </html>

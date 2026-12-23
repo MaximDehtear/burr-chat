@@ -894,6 +894,8 @@ async function openPersonaModal() {
   $personaStatus.textContent = "";
   $personaStatus.className = "settings-status";
   $personaStarter.value = "";
+  // Сброс секции импорта: панель свёрнута, поля и результаты очищены.
+  resetImportSection();
   // Автозаполнение имени и характера: серверный генератор (мгновенно).
   await suggestPersona();
 }
@@ -914,35 +916,48 @@ document.getElementById("persona-dice").addEventListener("click", () => {
   suggestPersona();
 });
 
+// Единая точка добавления карточки собеседника в сессию. Используется и
+// кнопкой «Добавить» (одна персона из формы), и импортом (несколько персон
+// из файла): не дублируем логику POST + обновление локального состояния.
+// Возвращает true при успехе (иначе бросает Error).
+async function addPersonaCard(name, systemPrompt, starterText = "") {
+  const result = await api(`/api/sessions/${currentSessionId}/personas`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      name: name,
+      system_prompt: systemPrompt,
+      starter_text: starterText,
+    }),
+  }).then((r) => r.json());
+  // Карточка появляется в локальном состоянии; стартовое сообщение —
+  // в чате (как реплика собеседника с именем и временем).
+  currentPersonas.push(result.persona);
+  if (result.message) {
+    appendPersonaMessage(result.message.content, {
+      name: result.message.name,
+      ts: result.message.ts,
+      personaId: result.message.persona_id,
+    });
+    scrollToEnd();
+  }
+  // Обновляем карточки в модалке настроек группы и панель в чате.
+  renderPersonaCards();
+  renderPersonaBar();
+  return true;
+}
+
 // Кнопка «Добавить»: создаёт карточку собеседника (+ стартовое сообщение).
 document.getElementById("persona-add").addEventListener("click", async () => {
   $personaStatus.textContent = "Добавление…";
   $personaStatus.className = "settings-status";
   try {
-    const result = await api(`/api/sessions/${currentSessionId}/personas`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        name: $personaName.value.trim(),
-        system_prompt: $personaCharacter.value.trim(),
-        starter_text: $personaStarter.value.trim(),
-      }),
-    }).then((r) => r.json());
-    // Карточка появляется в локальном состоянии; стартовое сообщение —
-    // в чате (как реплика собеседника с именем и временем).
-    currentPersonas.push(result.persona);
-    if (result.message) {
-      appendPersonaMessage(result.message.content, {
-        name: result.message.name,
-        ts: result.message.ts,
-        personaId: result.message.persona_id,
-      });
-      scrollToEnd();
-    }
+    await addPersonaCard(
+      $personaName.value.trim(),
+      $personaCharacter.value.trim(),
+      $personaStarter.value.trim(),
+    );
     closePersonaModal();
-    // Обновляем карточки в модалке настроек группы и панель в чате.
-    renderPersonaCards();
-    renderPersonaBar();
   } catch (err) {
     $personaStatus.textContent = "Ошибка: " + err.message;
     $personaStatus.className = "settings-status error";
@@ -951,6 +966,174 @@ document.getElementById("persona-add").addEventListener("click", async () => {
 
 function closePersonaModal() {
   $personaModal.hidden = true;
+}
+
+// ---------------- Импорт собеседников из файла ----------------
+// Пользователь грузит/вставляет лог чата (имена/ники + сообщения). Текст
+// уходит на POST /api/personas/import: сервер отдаёт его LLM, которая находит
+// участников, психологически профилирует каждого и возвращает карточки.
+// Мы показываем их списком (имя можно поправить, карточку — убрать), а по
+// кнопке «Добавить всех» создаём собеседников через addPersonaCard(). Общая
+// часть системного промпта = значение поля «Характер» в форме (base_prompt).
+
+const $importToggle = document.getElementById("persona-import-toggle");
+const $importPanel = document.getElementById("persona-import-panel");
+const $importFile = document.getElementById("persona-import-file");
+const $importText = document.getElementById("persona-import-text");
+const $importRun = document.getElementById("persona-import-run");
+const $importStatus = document.getElementById("persona-import-status");
+const $importResults = document.getElementById("persona-import-results");
+
+// Состояние импорта: массив карточек {name, character, sample_messages[]}.
+let importPersonas = [];
+
+// Сброс секции к исходному состоянию (при открытии модалки и после импорта).
+function resetImportSection() {
+  $importPanel.hidden = true;
+  $importFile.value = "";
+  $importText.value = "";
+  $importStatus.textContent = "";
+  $importStatus.className = "settings-status";
+  $importResults.innerHTML = "";
+  $importResults.hidden = true;
+  importPersonas = [];
+}
+
+// Переключатель панели «Импорт из файла».
+$importToggle.addEventListener("click", () => {
+  $importPanel.hidden = !$importPanel.hidden;
+});
+
+// Выбор файла: читаем как текст и подставляем в textarea (можно править).
+$importFile.addEventListener("change", async () => {
+  const file = $importFile.files && $importFile.files[0];
+  if (!file) return;
+  try {
+    $importText.value = await file.text();
+    setImportStatus(`Загружен файл: ${file.name}`, "ok");
+  } catch (err) {
+    setImportStatus("Не удалось прочитать файл: " + err.message, "error");
+  }
+});
+
+function setImportStatus(text, kind) {
+  $importStatus.textContent = text;
+  $importStatus.className = "settings-status" + (kind ? " " + kind : "");
+}
+
+// Кнопка «Проанализировать»: отправляем текст + общую часть характера на сервер.
+$importRun.addEventListener("click", async () => {
+  const text = $importText.value.trim();
+  if (!text) {
+    setImportStatus("Вставьте или загрузите текст чата", "error");
+    return;
+  }
+  $importRun.disabled = true;
+  setImportStatus("Анализирую чат…", "");
+  $importResults.hidden = true;
+  $importResults.innerHTML = "";
+  try {
+    const data = await api("/api/personas/import", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        text: text,
+        base_system_prompt: $personaCharacter.value.trim(),
+      }),
+    }).then((r) => r.json());
+    importPersonas = Array.isArray(data.participants) ? data.participants : [];
+    if (importPersonas.length === 0) {
+      setImportStatus("Участники не найдены", "error");
+      return;
+    }
+    renderImportResults();
+    setImportStatus(`Найдено участников: ${importPersonas.length}`, "ok");
+  } catch (err) {
+    setImportStatus("Ошибка: " + err.message, "error");
+  } finally {
+    $importRun.disabled = false;
+  }
+});
+
+// Отрисовка карточек-результатов: имя (редактируемое) + профиль + примеры.
+function renderImportResults() {
+  $importResults.innerHTML = "";
+  importPersonas.forEach((persona, index) => {
+    const card = document.createElement("div");
+    card.className = "import-persona";
+
+    const head = document.createElement("div");
+    head.className = "import-persona-head";
+    const nameInput = document.createElement("input");
+    nameInput.type = "text";
+    nameInput.className = "import-persona-name";
+    nameInput.value = persona.name || "";
+    nameInput.addEventListener("input", () => {
+      persona.name = nameInput.value;
+    });
+    const removeBtn = document.createElement("button");
+    removeBtn.type = "button";
+    removeBtn.className = "import-persona-remove";
+    removeBtn.title = "Убрать";
+    removeBtn.textContent = "✕";
+    removeBtn.addEventListener("click", () => {
+      importPersonas.splice(index, 1);
+      renderImportResults();
+    });
+    head.appendChild(nameInput);
+    head.appendChild(removeBtn);
+    card.appendChild(head);
+
+    const character = document.createElement("div");
+    character.className = "import-persona-character";
+    character.textContent = persona.character || "";
+    card.appendChild(character);
+
+    const samples = Array.isArray(persona.sample_messages)
+      ? persona.sample_messages.filter((s) => String(s).trim())
+      : [];
+    if (samples.length > 0) {
+      const samplesEl = document.createElement("div");
+      samplesEl.className = "import-persona-samples";
+      samplesEl.textContent = "Примеры: " + samples.join(" · ");
+      card.appendChild(samplesEl);
+    }
+
+    $importResults.appendChild(card);
+  });
+
+  // Кнопка «Добавить всех» под списком карточек.
+  const actions = document.createElement("div");
+  actions.className = "import-actions";
+  const addAll = document.createElement("button");
+  addAll.type = "button";
+  addAll.className = "btn-save";
+  addAll.textContent = "Добавить всех";
+  addAll.addEventListener("click", addAllImportedPersonas);
+  actions.appendChild(addAll);
+  $importResults.appendChild(actions);
+
+  $importResults.hidden = false;
+}
+
+// Добавление всех проанализированных участников в чат. system_prompt уже
+// собран на сервере (профиль + общая часть характера из формы).
+async function addAllImportedPersonas() {
+  if (importPersonas.length === 0) return;
+  setImportStatus("Добавляю участников…", "");
+  let added = 0;
+  try {
+    for (const persona of importPersonas) {
+      const name = String(persona.name || "").trim();
+      if (!name) continue;
+      await addPersonaCard(name, persona.system_prompt || persona.character || name);
+      added += 1;
+    }
+    setImportStatus(`Добавлено участников: ${added}`, "ok");
+    closePersonaModal();
+  } catch (err) {
+    setImportStatus("Ошибка при добавлении: " + err.message, "error");
+  }
 }
 
 // ---------------- Групповой чат: модалка настроек ----------------

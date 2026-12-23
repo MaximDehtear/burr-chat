@@ -776,3 +776,117 @@ details.reasoning .reasoning-text {
 /* Полос прокрутки в тон теме */
 ::-webkit-scrollbar { width: 8px; }
 ::-webkit-scrollbar-thumb { background: var(--border); border-radius: 4px; }
+
+
+/* ---------- Импорт собеседников из файла (модалка «Добавить») ---------- */
+/* Секция «Импорт из файла»: свёрнутый блок с кнопкой-переключателем и
+   панелью (file input + textarea + результат анализа). Визуально отделена
+   от полей формы лёгким разделителем и own-заголовком. */
+.import-section {
+  border-top: 1px dashed var(--border);
+  padding-top: 12px;
+}
+.import-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.import-section-head h3 {
+  margin: 0;
+  font-size: 13px;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--accent);
+}
+.btn-import-toggle,
+.btn-import-run {
+  background: transparent;
+  color: var(--accent);
+  border: 1px solid var(--accent);
+  border-radius: 8px;
+  padding: 7px 12px;
+  cursor: pointer;
+  font-size: 13px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.btn-import-toggle:hover,
+.btn-import-run:hover { background: rgba(79, 142, 247, 0.12); }
+.btn-import-run:disabled { opacity: 0.5; cursor: not-allowed; }
+.import-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 10px;
+}
+.import-hint {
+  color: var(--text-dim);
+  font-size: 12px;
+  line-height: 1.4;
+}
+.import-panel .field-row input[type="file"] {
+  flex: 1;
+  background: var(--bg-input);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  color: var(--text);
+  padding: 6px 8px;
+  font: inherit;
+  font-size: 12px;
+}
+.import-results {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 4px;
+}
+.import-persona {
+  background: var(--bg-input);
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--accent);
+  border-radius: 10px;
+  padding: 10px 12px;
+}
+.import-persona-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.import-persona-name {
+  flex: 1;
+  min-width: 0;
+  background: var(--bg-sidebar);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  color: var(--text);
+  padding: 5px 8px;
+  font: inherit;
+  font-size: 13px;
+  font-weight: 700;
+}
+.import-persona-remove {
+  background: none;
+  border: none;
+  color: var(--text-dim);
+  cursor: pointer;
+  font-size: 15px;
+}
+.import-persona-remove:hover { color: var(--danger); }
+.import-persona-character {
+  color: var(--text-dim);
+  font-size: 12px;
+  line-height: 1.4;
+  margin-top: 6px;
+}
+.import-persona-samples {
+  margin-top: 6px;
+  font-size: 11px;
+  color: var(--text-dim);
+  font-style: italic;
+}
+.import-actions {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: 4px;
+}

@@ -49,7 +49,12 @@ from pydantic import BaseModel
 
 from burr_chat.config import Settings
 from burr_chat.llm import ChatClient, ChatMessage, LLMError
-from burr_chat.personas import generate_character, generate_name, new_persona
+from burr_chat.personas import (
+    generate_character,
+    generate_character_from_description,
+    generate_name,
+    new_persona,
+)
 from burr_chat.web.sessions import SessionService
 from burr_chat.web.storage import UploadError, UploadStore
 
@@ -199,6 +204,17 @@ class PersonaCounterRequest(BaseModel):
     """Тело PUT-запроса: прибавить N реплик к счётчику каждого собеседника."""
 
     amount: int
+
+
+class UpdatePersonaRequest(BaseModel):
+    """Тело PUT-запроса: обновить имя и/или характер собеседника.
+
+    Оба поля опциональны: если одно пустое — оно не меняется (или можно
+    передать пустую строку, чтобы очистить, но обычно это не нужно).
+    """
+
+    name: str | None = None
+    system_prompt: str | None = None
 
 
 class GroupSettingsRequest(BaseModel):
@@ -599,9 +615,11 @@ def create_app(settings: Settings, chat_client: ChatClient) -> FastAPI:
             # Имя-заглушка, если модель не дала его: генерируем читабельное.
             if not name:
                 name = generate_name({str(p.get("name", "")) for p in participants})
-            # Склеиваем профиль участника с ОБЩЕЙ частью системного промпта.
+            # Формируем системный промпт из описания характера участника.
+            # НЕ включаем sample_messages (текст из проанализированных чатов)
+            # в системный промпт — это нарушает требование.
             profile = character or "Участник группового чата."
-            system_prompt = f"{profile}\n\n{body.base_system_prompt.strip()}".strip()
+            system_prompt = generate_character_from_description(name, profile)
             samples = item.get("sample_messages")
             sample_list = (
                 [str(s) for s in samples if str(s).strip()] if isinstance(samples, list) else []
@@ -625,6 +643,41 @@ def create_app(settings: Settings, chat_client: ChatClient) -> FastAPI:
             raise HTTPException(status_code=400, detail="amount должен быть >= 1")
         affected = sessions.add_counter(session_id, body.amount)
         return {"affected": affected}
+
+    @app.put("/api/sessions/{session_id}/personas/{persona_id}")
+    async def update_persona(
+        session_id: str, persona_id: str, body: UpdatePersonaRequest
+    ) -> dict[str, object]:
+        """Редактирование собеседника: имя и/или характер.
+
+        Клик по карточке в панели или в модалке настроек открывает форму
+        редактирования. Оба поля опциональны: если одно не передано (None)
+        — оно остаётся прежним. Пустая строка clears поле (редкий случай).
+        """
+        existing = sessions.load_history(session_id)
+        if existing is None:
+            raise HTTPException(status_code=404, detail="Сессия не найдена")
+        # Найдём текущую персону, чтобы подставить старые значения для полей,
+        # которые не передали.
+        persona_dict = next((p for p in existing.personas if p.get("id") == persona_id), None)
+        if persona_dict is None:
+            raise HTTPException(status_code=404, detail="Собеседник не найден")
+        name = body.name if body.name is not None else str(persona_dict.get("name", ""))
+        system_prompt = (
+            body.system_prompt
+            if body.system_prompt is not None
+            else str(persona_dict.get("system_prompt", ""))
+        )
+        if not name.strip():
+            raise HTTPException(status_code=400, detail="Имя не может быть пустым")
+        if not sessions.update_persona(session_id, persona_id, name, system_prompt):
+            raise HTTPException(status_code=500, detail="Не удалось обновить собеседника")
+        # Возвращаем обновлённую сессию (клиент синхронизирует currentPersonas).
+        history = sessions.load_history(session_id)
+        return {
+            "persona": next((p for p in history.personas if p.get("id") == persona_id), None),
+            "personas": history.personas,
+        }
 
     @app.put("/api/sessions/{session_id}/group-settings")
     async def update_group_settings(

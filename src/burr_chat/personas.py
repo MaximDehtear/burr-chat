@@ -127,6 +127,25 @@ _PERSONA_TEMPLATE = """Ты — {name}, участник группового ч
 и мнением."""
 
 
+def generate_character_from_description(name: str, description: str) -> str:
+    """Сгенерировать системный промпт из описания характера участника.
+
+    Используется при импорте участников из чата: ИИ анализирует сообщения
+    и создаёт психологический профиль (description). Мы берём этот профиль
+    и вставляем его в шаблон вместо стандартных {temperament}, {style}, {focus}.
+
+    Args:
+        name: имя участника.
+        description: психологический профиль и стиль речи от ИИ.
+
+    Returns:
+        Полный системный промпт с правилами участия в групповом чате.
+    """
+    return _PERSONA_TEMPLATE.format(
+        name=name, temperament=description, style=description, focus=description
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class Persona:
     """Карточка AI-собеседника.

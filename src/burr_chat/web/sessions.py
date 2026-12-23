@@ -616,6 +616,55 @@ class SessionService:
         logger.info("Added %d to counters of %d personas in %s", amount, len(updated), session_id)
         return len(updated)
 
+    def update_persona(
+        self, session_id: str, persona_id: str, name: str, system_prompt: str
+    ) -> bool:
+        """Обновляет имя и/или характер собеседника в сессии.
+
+        Возвращает True при успехе, False если сессия или персона не найдены.
+        Мутация вне Burr-хода: position=MANUAL_POSITION (как у add_counter).
+        """
+        with self._mutation_lock:
+            persisted = self._persister.load(self._settings.tracker_project, session_id)
+            if persisted is None:
+                return False
+            state = _extract_state(persisted)
+            sequence_id = int(persisted.get("sequence_id", 0))
+            raw_personas = state.get("personas", []) or []
+            personas = [Persona.from_dict(p) for p in raw_personas if isinstance(p, dict)]
+            # Ищем персону по id.
+            target = next((p for p in personas if p.id == persona_id), None)
+            if target is None:
+                return False
+            from dataclasses import replace
+
+            updated = [
+                replace(p, name=name.strip(), system_prompt=system_prompt.strip())
+                if p.id == persona_id
+                else p
+                for p in personas
+            ]
+            old_state = State(
+                {
+                    "history": [],
+                    "attachments": [],
+                    "mode": "classic",
+                    "personas": [],
+                    "speaker_mode": "dispatcher",
+                }
+            ).update(**{k: v for k, v in state.items() if not k.startswith("__")})
+            new_state = old_state.update(personas=[p.to_dict() for p in updated])
+            self._persister.save(
+                self._settings.tracker_project,
+                session_id,
+                sequence_id + 1,
+                MANUAL_POSITION,
+                new_state,
+                "completed",
+            )
+        logger.info("Updated persona %s in session %s", name, session_id)
+        return True
+
     def set_speaker_mode(self, session_id: str, speaker_mode: str) -> bool:
         """Сохраняет режим выбора говорящего (dispatcher/round_robin/random)."""
         with self._mutation_lock:

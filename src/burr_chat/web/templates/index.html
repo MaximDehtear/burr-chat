@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>burr-chat</title>
-  <link rel="stylesheet" href="/static/style.css?v=8">
+  <link rel="stylesheet" href="/static/style.css?v=9">
 </head>
 <body>
   <div class="layout">
@@ -186,7 +186,9 @@
               <input type="file" id="persona-import-file" accept=".txt,.md,.log,text/plain">
               <button type="button" id="persona-import-run" class="btn-import-run">Проанализировать</button>
             </div>
-            <textarea id="persona-import-text" rows="5" placeholder="Или вставьте текст чата сюда…"></textarea>
+            <label class="field">
+              <textarea id="persona-import-text" rows="5" placeholder="Или вставьте текст чата сюда…"></textarea>
+            </label>
             <div id="persona-import-status" class="settings-status"></div>
             <div id="persona-import-results" class="import-results" hidden></div>
           </div>
@@ -207,6 +209,32 @@
   </div>
 
   <!-- Модалка настроек группового чата -->
+  <!-- Модалка редактирования собеседника -->
+  <div id="edit-persona-modal" class="modal-overlay" hidden>
+    <div class="modal">
+      <div class="modal-header">
+        <h2>✏️ Редактировать собеседника</h2>
+        <button id="edit-persona-close" class="btn-close" title="Закрыть">✕</button>
+      </div>
+      <div class="modal-body">
+        <label class="field">
+          <span>Имя</span>
+          <input type="text" id="edit-persona-name">
+        </label>
+        <label class="field">
+          <span>Характер (системный промпт)</span>
+          <textarea id="edit-persona-character" rows="8"></textarea>
+        </label>
+      </div>
+      <div class="modal-footer">
+        <span id="edit-persona-status" class="settings-status"></span>
+        <button id="edit-persona-cancel" class="btn-cancel">Отмена</button>
+        <button id="edit-persona-save" class="btn-save">Сохранить</button>
+      </div>
+    </div>
+  </div>
+
+
   <div id="group-modal" class="modal-overlay" hidden>
     <div class="modal">
       <div class="modal-header">
@@ -253,6 +281,6 @@
   </div>
 
   <script src="/static/markdown.js?v=3"></script>
-  <script src="/static/app.js?v=11"></script>
+  <script src="/static/app.js?v=12"></script>
 </body>
 </html>

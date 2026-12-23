@@ -311,6 +311,8 @@ function renderPersonaBar() {
     chip.appendChild(avatar);
     chip.appendChild(name);
     chip.appendChild(counter);
+    chip.addEventListener("click", () => openEditPersonaModal(persona.id));
+    chip.style.cursor = "pointer";
     $personaBar.appendChild(chip);
   }
 }
@@ -797,6 +799,7 @@ document.addEventListener("keydown", (e) => {
   if (e.key !== "Escape") return;
   if (!$settingsModal.hidden) closeSettings();
   else if (!$personaModal.hidden) closePersonaModal();
+  else if (!$editPersonaModal.hidden) closeEditPersonaModal();
   else if (!$groupModal.hidden) closeGroupModal();
 });
 
@@ -1190,6 +1193,8 @@ function renderPersonaCards() {
     card.appendChild(name);
     card.appendChild(character);
     card.appendChild(counter);
+    card.addEventListener("click", () => openEditPersonaModal(persona.id));
+    card.style.cursor = "pointer";
     container.appendChild(card);
   }
 }
@@ -1285,6 +1290,65 @@ $groupPause.addEventListener("change", async () => {
     $groupStatus.className = "settings-status error";
   }
 });
+
+// ---------------- Редактирование собеседника ----------------
+const $editPersonaModal = document.getElementById("edit-persona-modal");
+const $editPersonaName = document.getElementById("edit-persona-name");
+const $editPersonaCharacter = document.getElementById("edit-persona-character");
+const $editPersonaStatus = document.getElementById("edit-persona-status");
+
+let editingPersonaId = null;  // id персоны, которую редактируем.
+
+function openEditPersonaModal(personaId) {
+  const persona = currentPersonas.find((p) => p.id === personaId);
+  if (!persona) return;
+  editingPersonaId = personaId;
+  $editPersonaName.value = persona.name;
+  $editPersonaCharacter.value = persona.system_prompt || "";
+  $editPersonaStatus.textContent = "";
+  $editPersonaStatus.className = "settings-status";
+  $editPersonaModal.hidden = false;
+}
+
+function closeEditPersonaModal() {
+  $editPersonaModal.hidden = true;
+  editingPersonaId = null;
+}
+
+document.getElementById("edit-persona-close").addEventListener("click", closeEditPersonaModal);
+document.getElementById("edit-persona-cancel").addEventListener("click", closeEditPersonaModal);
+$editPersonaModal.addEventListener("click", (e) => {
+  if (e.target === $editPersonaModal) closeEditPersonaModal();
+});
+
+document.getElementById("edit-persona-save").addEventListener("click", async () => {
+  if (!editingPersonaId) return;
+  const name = $editPersonaName.value.trim();
+  const systemPrompt = $editPersonaCharacter.value.trim();
+  if (!name) {
+    $editPersonaStatus.textContent = "Имя не может быть пустым";
+    $editPersonaStatus.className = "settings-status error";
+    return;
+  }
+  $editPersonaStatus.textContent = "Сохранение…";
+  $editPersonaStatus.className = "settings-status";
+  try {
+    const data = await api(`/api/sessions/${currentSessionId}/personas/${editingPersonaId}`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name, system_prompt: systemPrompt }),
+    }).then((r) => r.json());
+    // Синхронизируем локальные данные.
+    currentPersonas = data.personas || [];
+    renderPersonaCards();
+    renderPersonaBar();
+    closeEditPersonaModal();
+  } catch (err) {
+    $editPersonaStatus.textContent = "Ошибка: " + err.message;
+    $editPersonaStatus.className = "settings-status error";
+  }
+});
+
 
 // ---------------- Вмешательство в дискуссию ----------------
 // Кнопка «✋ Вмешаться» в шапке: видна только во время группового хода

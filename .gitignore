@@ -34,3 +34,5 @@ debug_*.txt
 debug_*.py
 # Артефакт сборки сайта документации (создаётся CI / tools/build_docs_site.py)
 _site/
+# Артефакты Graphify CLI (граф кодовой базы: graph.json, cache/, отчёты)
+graphify-out/
